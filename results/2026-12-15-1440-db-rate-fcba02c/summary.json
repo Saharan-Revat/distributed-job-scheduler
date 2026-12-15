@@ -1,0 +1,268 @@
+{
+  "args": {
+    "rates": "500,1000,1500,2000,3000,4000,6000,8000",
+    "seconds": 40,
+    "warmup": 10,
+    "procs": 4,
+    "conns": 16,
+    "batch": 32,
+    "out": "/out"
+  },
+  "steps": [
+    {
+      "mode": "single",
+      "target_rate": 500,
+      "completed_per_sec": 500.0,
+      "backlog_at_end": 5,
+      "expected_jobs": 20000,
+      "succeeded": 20000,
+      "effects": 20000,
+      "outbox_left": 0,
+      "arrival_to_claim_ms": {
+        "p50": 11.0,
+        "p95": 18.7,
+        "p99": 19.6
+      },
+      "errors": [],
+      "sustained": true
+    },
+    {
+      "mode": "single",
+      "target_rate": 1000,
+      "completed_per_sec": 998.8,
+      "backlog_at_end": 46,
+      "expected_jobs": 40000,
+      "succeeded": 40000,
+      "effects": 40000,
+      "outbox_left": 0,
+      "arrival_to_claim_ms": {
+        "p50": 10.9,
+        "p95": 15.3,
+        "p99": 32.0
+      },
+      "errors": [],
+      "sustained": true
+    },
+    {
+      "mode": "single",
+      "target_rate": 1500,
+      "completed_per_sec": 1467.5,
+      "backlog_at_end": 990,
+      "expected_jobs": 60000,
+      "succeeded": 60000,
+      "effects": 60000,
+      "outbox_left": 0,
+      "arrival_to_claim_ms": {
+        "p50": 12.7,
+        "p95": 614.9,
+        "p99": 844.0
+      },
+      "errors": [],
+      "sustained": false
+    },
+    {
+      "mode": "single",
+      "target_rate": 2000,
+      "completed_per_sec": 2000.4,
+      "backlog_at_end": 18,
+      "expected_jobs": 80000,
+      "succeeded": 80000,
+      "effects": 80000,
+      "outbox_left": 0,
+      "arrival_to_claim_ms": {
+        "p50": 10.9,
+        "p95": 14.8,
+        "p99": 19.4
+      },
+      "errors": [],
+      "sustained": true
+    },
+    {
+      "mode": "single",
+      "target_rate": 3000,
+      "completed_per_sec": 3154.4,
+      "backlog_at_end": 1370,
+      "expected_jobs": 120000,
+      "succeeded": 120000,
+      "effects": 120000,
+      "outbox_left": 0,
+      "arrival_to_claim_ms": {
+        "p50": 8107.2,
+        "p95": 14781.8,
+        "p99": 15544.9
+      },
+      "errors": [],
+      "sustained": true
+    },
+    {
+      "mode": "single",
+      "target_rate": 4000,
+      "completed_per_sec": 757.6,
+      "backlog_at_end": 112112,
+      "expected_jobs": 160000,
+      "succeeded": 160000,
+      "effects": 160000,
+      "outbox_left": 0,
+      "arrival_to_claim_ms": {
+        "p50": 25198.1,
+        "p95": 32677.8,
+        "p99": 33388.1
+      },
+      "errors": [],
+      "sustained": false
+    },
+    {
+      "mode": "single",
+      "target_rate": 6000,
+      "completed_per_sec": 845.7,
+      "backlog_at_end": 187803,
+      "expected_jobs": 240000,
+      "succeeded": 240000,
+      "effects": 240000,
+      "outbox_left": 0,
+      "arrival_to_claim_ms": {
+        "p50": 33339.8,
+        "p95": 36949.1,
+        "p99": 37275.2
+      },
+      "errors": [],
+      "sustained": false
+    },
+    {
+      "mode": "batched",
+      "target_rate": 500,
+      "completed_per_sec": 500.0,
+      "backlog_at_end": 4,
+      "expected_jobs": 20000,
+      "succeeded": 20000,
+      "effects": 20000,
+      "outbox_left": 0,
+      "arrival_to_claim_ms": {
+        "p50": 11.0,
+        "p95": 18.8,
+        "p99": 20.3
+      },
+      "errors": [],
+      "sustained": true
+    },
+    {
+      "mode": "batched",
+      "target_rate": 1000,
+      "completed_per_sec": 1000.1,
+      "backlog_at_end": 9,
+      "expected_jobs": 40000,
+      "succeeded": 40000,
+      "effects": 40000,
+      "outbox_left": 0,
+      "arrival_to_claim_ms": {
+        "p50": 11.2,
+        "p95": 15.7,
+        "p99": 20.9
+      },
+      "errors": [],
+      "sustained": true
+    },
+    {
+      "mode": "batched",
+      "target_rate": 1500,
+      "completed_per_sec": 1500.0,
+      "backlog_at_end": 13,
+      "expected_jobs": 60000,
+      "succeeded": 60000,
+      "effects": 60000,
+      "outbox_left": 0,
+      "arrival_to_claim_ms": {
+        "p50": 10.8,
+        "p95": 14.8,
+        "p99": 16.3
+      },
+      "errors": [],
+      "sustained": true
+    },
+    {
+      "mode": "batched",
+      "target_rate": 2000,
+      "completed_per_sec": 2000.2,
+      "backlog_at_end": 19,
+      "expected_jobs": 80000,
+      "succeeded": 80000,
+      "effects": 80000,
+      "outbox_left": 0,
+      "arrival_to_claim_ms": {
+        "p50": 11.1,
+        "p95": 15.2,
+        "p99": 16.8
+      },
+      "errors": [],
+      "sustained": true
+    },
+    {
+      "mode": "batched",
+      "target_rate": 3000,
+      "completed_per_sec": 3000.1,
+      "backlog_at_end": 30,
+      "expected_jobs": 120000,
+      "succeeded": 120000,
+      "effects": 120000,
+      "outbox_left": 0,
+      "arrival_to_claim_ms": {
+        "p50": 12.1,
+        "p95": 17.0,
+        "p99": 20.9
+      },
+      "errors": [],
+      "sustained": true
+    },
+    {
+      "mode": "batched",
+      "target_rate": 4000,
+      "completed_per_sec": 3989.2,
+      "backlog_at_end": 379,
+      "expected_jobs": 160000,
+      "succeeded": 160000,
+      "effects": 160000,
+      "outbox_left": 0,
+      "arrival_to_claim_ms": {
+        "p50": 19.9,
+        "p95": 61.3,
+        "p99": 77.6
+      },
+      "errors": [],
+      "sustained": true
+    },
+    {
+      "mode": "batched",
+      "target_rate": 6000,
+      "completed_per_sec": 5999.6,
+      "backlog_at_end": 70,
+      "expected_jobs": 240000,
+      "succeeded": 240000,
+      "effects": 240000,
+      "outbox_left": 0,
+      "arrival_to_claim_ms": {
+        "p50": 11.1,
+        "p95": 14.9,
+        "p99": 16.7
+      },
+      "errors": [],
+      "sustained": true
+    },
+    {
+      "mode": "batched",
+      "target_rate": 8000,
+      "completed_per_sec": 7958.8,
+      "backlog_at_end": 1353,
+      "expected_jobs": 320000,
+      "succeeded": 320000,
+      "effects": 320000,
+      "outbox_left": 0,
+      "arrival_to_claim_ms": {
+        "p50": 13.9,
+        "p95": 79.3,
+        "p99": 164.4
+      },
+      "errors": [],
+      "sustained": true
+    }
+  ]
+}
