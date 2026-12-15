@@ -1,0 +1,19 @@
+git_sha: d867828
+started: 2026-12-15T21:57:28Z
+cpu: Apple M4, 10 cores, 16 GB
+macos: 15.7.3
+power: Now drawing from 'AC Power', low power mode: 0
+vm.swapusage: total = 7168.00M  used = 6139.00M  free = 1029.00M  (encrypted)
+colima:
+PROFILE    STATUS     ARCH       CPUS    MEMORY    DISK      RUNTIME    ADDRESS
+default    Running    aarch64    4       6GiB      100GiB    docker     
+djs        Running    aarch64    8       10GiB     60GiB     docker     
+postgres limits: 4 CPUs, 2500 MB
+postgres (PostgreSQL) 17.12 (Debian 17.12-1.pgdg13+1)
+images:
+postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+synchronous_commit: on
+fsync: on
+full_page_writes: on
+shared_buffers: 1GB
+max_wal_size: 4GB
