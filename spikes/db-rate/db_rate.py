@@ -28,15 +28,18 @@ INSERT INTO outbox (job_id, topic, message_key, body, headers)
 SELECT id, $7, id::text, jsonb_build_object('job_id', id, 'schema_version', 1), $5 FROM j
 """
 RELAY = """
-DELETE FROM outbox WHERE id IN (
-  SELECT id FROM outbox WHERE topic = $1 ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED)
+DELETE FROM outbox WHERE id = ANY(ARRAY(
+  SELECT id FROM outbox WHERE topic = $1 ORDER BY id LIMIT 500 FOR UPDATE SKIP LOCKED))
 RETURNING job_id
 """
+# `status || ''` stops the planner from using the partial status indexes here. They
+# fill with dead entries, and scanning them made one lookup read ~18,000 entries.
+# The job ID is known, so the primary key is always the right path.
 CLAIM = """
 WITH c AS (
   UPDATE jobs SET status = 'RUNNING', attempt = attempt + 1, lease_owner = $2,
          lease_expires_at = now() + interval '30 seconds', updated_at = now()
-  WHERE id = ANY($1::uuid[]) AND status = 'QUEUED'
+  WHERE id = ANY($1::uuid[]) AND status || '' = 'QUEUED'
   RETURNING id, attempt, payload),
 a AS (
   INSERT INTO job_attempts (job_id, attempt, worker_id, service_version, claimed_at)
@@ -49,7 +52,7 @@ WITH d AS (
   UPDATE jobs j SET status = 'SUCCEEDED', lease_owner = NULL, lease_expires_at = NULL,
          finished_at = now(), updated_at = now()
   FROM unnest($1::uuid[], $2::int[]) AS t(id, attempt)
-  WHERE j.id = t.id AND j.attempt = t.attempt AND j.status = 'RUNNING' AND j.lease_owner = $3
+  WHERE j.id = t.id AND j.attempt = t.attempt AND j.status || '' = 'RUNNING' AND j.lease_owner = $3
   RETURNING j.id, j.attempt),
 e AS (
   INSERT INTO job_effects (job_id, effect_name, attempt, amount)
@@ -181,14 +184,24 @@ def run_step(a, rate, outdir):
         (SELECT count(*) FROM jobs WHERE status = 'SUCCEEDED') AS succeeded,
         (SELECT count(*) FROM job_effects) AS effects,
         (SELECT count(*) FROM outbox) AS outbox_left""", True))[0]
+    tables = asyncio.run(admin(a.dsn, """SELECT relname, seq_scan, seq_tup_read, idx_scan,
+        n_dead_tup, autovacuum_count, autoanalyze_count FROM pg_stat_user_tables""", True))
     got = finished / (end - warm)
+    per_sec = [0] * end
+    for j in jobs:
+        if j[2] is not None and j[2] < end:
+            per_sec[int(j[2])] += 1
+    worst = min(per_sec[warm:end])
+    p95 = pct(lat, .95)
     res = {"mode": a.mode, "target_rate": rate, "completed_per_sec": round(got, 1),
-           "backlog_at_end": backlog, "expected_jobs": expected, **dict(db),
+           "worst_second": worst, "backlog_at_end": backlog, "expected_jobs": expected, **dict(db),
            "arrival_to_claim_ms": {k: pct(lat, p) for k, p in
                                    (("p50", .5), ("p95", .95), ("p99", .99))},
-           "errors": errors[:5]}
-    # Sustained: keeps up, and the backlog is under half a second of arrivals.
-    res["sustained"] = (not errors and got >= rate * 0.98 and backlog <= rate * 0.5
+           "errors": errors[:5], "tables": [dict(t) for t in tables]}
+    # Sustained: keeps up in every second, with low latency and no growing backlog.
+    # An average alone is not enough: catching up after a stall can hide the stall.
+    res["sustained"] = (not errors and got >= rate * 0.98 and worst >= rate * 0.9
+                        and p95 is not None and p95 < 100 and backlog <= rate * 0.5
                         and db["succeeded"] == db["effects"] == expected)
     with gzip.open(f"{outdir}/{a.mode}-{rate}.csv.gz", "wt", newline="") as f:
         w = csv.writer(f)
