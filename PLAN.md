@@ -1,6 +1,6 @@
 # Distributed Job Scheduler: Implementation Plan
 
-Status: plan only, no code written. Date: 2026-12-15.
+Status: phase 0 done; phase 1 next. Started: 2026-12-15.
 
 ## 0. Starting point and decisions
 
@@ -11,7 +11,7 @@ Status: plan only, no code written. Date: 2026-12-15.
 | Experience | Comfortable with Java, Kubernetes, Terraform | No learning phases |
 | Time | 2 to 3 weeks | 15 working days, assuming about 6 focused hours each. A 10-day cut is defined in section 7 |
 
-**Your laptop:** Apple M4, 10 cores, 16 GB RAM, 272 GB free. Docker's VM currently has 4 CPUs and about 6 GB, which is too small. Raise it to 8 CPUs and 10 GB. No Java runtime, kind, kubectl, k6, Terraform or Maven is installed; phase 0 installs them.
+**Your laptop:** Apple M4, 10 cores, 16 GB RAM, 272 GB free. Docker's VM currently has 4 CPUs and about 6 GB, which is too small. It also runs another project, so this project uses a separate Colima VM named `djs` with 8 CPUs and 10 GB.
 
 ### 0.1 Why start fresh
 
@@ -133,6 +133,8 @@ Indexes:
 - Partial on `next_run_at` where `RETRY_WAIT`.
 - Partial on `updated_at` where `QUEUED`.
 - Partial on `(finished_at, id)` where `DEAD`.
+
+**Lookup rule, from phase 0:** claim and finish queries must find jobs by primary key. Postgres otherwise chose the partial status indexes, which fill with dead entries, and read about 18,000 of them to find one job. Write the status check so those indexes cannot match it (`status || '' = 'QUEUED'`), and add an integration test that checks the query plan.
 
 **`job_attempts`**: primary key `(job_id, attempt)`, then `worker_id`, `service_version`, `claimed_at`, `started_at`, `finished_at`, `outcome` (`SUCCEEDED`, `FAILED`, `ABANDONED`, `CANCELLED`), `error_class`, `error`. This is the permanent record of every run.
 
@@ -281,9 +283,22 @@ Use plain Java rather than Spring Boot: it uses less memory and keeps the consum
 Each phase ends in a demo. CI starts in phase 1.
 
 ### Phase 0: Setup and risk check (day 1)
-- Install JDK 21, kind, kubectl, k6 and Terraform. Use the Maven wrapper. Resize the Docker VM.
+- Install JDK 21, kind, kubectl, k6 and Terraform. Use the Maven wrapper. Give the project its own Docker VM.
 - Create the repo. Write a throwaway test of the main database pattern: insert, claim and complete at increasing rates, with durable commits on.
 - **Demo:** a committed result showing the highest database rate on this laptop. If it is near 1,000 jobs/sec, batching moves into phase 2.
+
+**Result (2026-12-15, two matching runs, 30 measured seconds per rate):**
+
+| Mode | Highest rate passed | First miss |
+|---|---|---|
+| One commit per job for each step | 6,000 jobs/sec (p95 31 ms) | 8,000 |
+| Claims and finishes batched, up to 32 | 8,000 jobs/sec (p95 15 to 16 ms) | Not reached |
+
+- Postgres only: no HTTP, Kafka, Redis, tracing or handler work. This is **not** scheduler throughput.
+- Postgres had 4 CPUs and 2.5 GB. Raw data and an earlier flawed run are in `results/`.
+- Decision: batching finishes is not needed for 1,000 jobs/sec. Batched claims stay because workers already poll in batches.
+- Commits were durable inside the VM, but the measured sync time (about 55 µs) suggests macOS may not force data to the physical disk. Worker and Postgres crashes are covered; sudden power loss is not proven.
+- The Mac used 6.1 to 6.7 GB of swap. Memory is now the main risk for the full stack.
 
 ### Phase 1: One job end to end (days 2 to 3)
 - Schema, submit and status endpoints, outbox relay, Kafka topics, basic Python worker.
@@ -451,8 +466,8 @@ Afterward: run `terraform destroy`, confirm that no tagged resources remain, and
 
 | Risk | Response |
 |---|---|
-| Laptop cannot hold 1,000/sec with everything running | Test on day 1; batch claims, completions and relay work; report the real limit |
-| 16 GB of RAM is tight | All-in-one telemetry image; use Compose or kind, never both at once |
+| Laptop cannot hold 1,000/sec with everything running | Postgres alone passed 6,000/sec. Measure again as the API, Kafka and tracing are added; report the real limit |
+| 16 GB of RAM is tight; swap was already 6 to 7 GB in phase 0 | Stop other VMs and heavy apps for benchmarks; all-in-one telemetry image; use Compose or kind, never both at once |
 | Two workers drift apart | Shared samples and one crash test suite for both |
 | Phases 2 and 3 run over | Use the cut list; do not shorten crash tests |
 

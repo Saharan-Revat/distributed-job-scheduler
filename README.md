@@ -3,7 +3,7 @@
 Jobs submitted through a REST API run on Python and Java workers that can crash
 at any time. Delivery is at least once, with idempotent effects.
 
-**Status:** phase 0 (setup and risk check). The scheduler is not built yet. See [PLAN.md](PLAN.md).
+**Status:** phase 0 (setup and risk check) is done. The scheduler is not built yet. See [PLAN.md](PLAN.md).
 
 ## Setup (macOS, Apple silicon)
 
