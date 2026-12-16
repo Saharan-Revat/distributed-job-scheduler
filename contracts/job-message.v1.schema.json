@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "JobMessage v1",
+  "description": "Says that a job may be ready. The payload stays in Postgres and is returned by the claim. Readers must ignore unknown fields.",
+  "type": "object",
+  "required": ["schema_version", "message_id", "job_id", "job_type", "runtime", "priority", "reason", "enqueued_at"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "message_id": {"type": "string", "format": "uuid"},
+    "job_id": {"type": "string", "format": "uuid"},
+    "job_type": {"type": "string", "minLength": 1, "maxLength": 100},
+    "runtime": {"enum": ["python", "java"]},
+    "priority": {"enum": ["high", "normal", "low"]},
+    "reason": {"enum": ["SUBMIT", "RETRY", "RECOVERY", "REQUEUE"]},
+    "enqueued_at": {"type": "string", "format": "date-time"}
+  }
+}

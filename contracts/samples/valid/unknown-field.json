@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "message_id": "0198c1f2-0000-7000-8000-000000000001",
+  "job_id": "0198c1f2-0000-7000-8000-000000000002",
+  "job_type": "ledger.credit",
+  "runtime": "python",
+  "priority": "normal",
+  "reason": "SUBMIT",
+  "enqueued_at": "2026-12-15T14:30:00.123Z",
+  "added_later": {
+    "ignored": true
+  }
+}

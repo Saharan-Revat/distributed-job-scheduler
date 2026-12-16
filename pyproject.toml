@@ -1,0 +1,39 @@
+[project]
+name = "distributed-job-scheduler"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["libs/python-common", "services/api", "services/dispatcher", "services/worker-python"]
+
+[tool.uv.sources]
+djs-common = { workspace = true }
+djs-api = { workspace = true }
+djs-dispatcher = { workspace = true }
+djs-worker = { workspace = true }
+
+[dependency-groups]
+dev = [
+  "djs-common", "djs-api", "djs-dispatcher", "djs-worker",
+  "pytest", "pytest-asyncio", "testcontainers", "httpx", "jsonschema", "ruff",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["spikes"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/integration/conftest.py" = ["E402"]  # Docker settings must come before imports
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "RUF"]

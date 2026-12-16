@@ -1,0 +1,21 @@
+# One image for every Python service; the command picks which one runs.
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS build
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+COPY libs libs
+COPY services services
+RUN uv sync --frozen --no-dev --all-packages --no-editable
+
+FROM python:3.12-slim-bookworm
+# tini runs as PID 1. A process that is PID 1 ignores SIGKILL from inside its own
+# container, which would make forced-crash tests do nothing.
+RUN apt-get update && apt-get install -y --no-install-recommends tini procps \
+  && rm -rf /var/lib/apt/lists/* && useradd --uid 10001 app
+WORKDIR /app
+COPY --from=build /app/.venv .venv
+COPY db/migrations db/migrations
+ARG VERSION=dev
+ENV PATH=/app/.venv/bin:$PATH PYTHONUNBUFFERED=1 DJS_SERVICE_VERSION=$VERSION
+USER app
+ENTRYPOINT ["tini", "--"]

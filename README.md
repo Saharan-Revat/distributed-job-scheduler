@@ -3,15 +3,30 @@
 Jobs submitted through a REST API run on Python and Java workers that can crash
 at any time. Delivery is at least once, with idempotent effects.
 
-**Status:** phase 0 (setup and risk check) is done. The scheduler is not built yet. See [PLAN.md](PLAN.md).
+**Status:** phase 1. Jobs flow from the API through Postgres and Kafka to a Python
+worker. Recovery from killed workers, retries and the Java worker are not built yet.
+See [PLAN.md](PLAN.md).
 
 ## Setup (macOS, Apple silicon)
 
-    brew install colima docker docker-compose openjdk@21 kind kubectl k6 uv
+    brew install colima docker docker-compose docker-buildx openjdk@21 kind kubectl k6 uv
     brew install hashicorp/tap/terraform
     make vm-up
 
 The project uses its own Colima VM (`djs`) and does not touch your default one.
+
+## Run it
+
+    make up      # build and start everything; the API is on http://127.0.0.1:8080/docs
+    make demo    # stop Kafka, submit 100 jobs, start Kafka, check that all 100 finish
+    make test    # unit and integration tests
+    make down    # stop and keep the data
+
+Submit a job:
+
+    curl -X POST http://127.0.0.1:8080/v1/jobs \
+      -H 'Idempotency-Key: my-first-job' -H 'Content-Type: application/json' \
+      -d '{"job_type": "ledger.credit", "payload": {"account": "a1", "amount": 5}}'
 
 ## Results
 

@@ -1,6 +1,6 @@
 # Distributed Job Scheduler: Implementation Plan
 
-Status: phase 0 done; phase 1 next. Started: 2026-12-15.
+Status: phases 0 and 1 done; phase 2 next. Started: 2026-12-15.
 
 ## 0. Starting point and decisions
 
@@ -305,6 +305,14 @@ Each phase ends in a demo. CI starts in phase 1.
 - Compose, unit tests, integration tests with Testcontainers, GitHub Actions.
 - **Demo:** stop Kafka, submit 100 jobs, start Kafka, and watch all 100 finish.
 
+**Result (2026-12-15):** the demo passes: 100 jobs accepted with Kafka stopped, and all 100 finished with one effect each after it returned. The stack also came through a 25-second Kafka outage, repeated Postgres restarts and a graceful worker stop without losing a job. These are functional checks, not benchmarks.
+
+Known gaps until phase 2:
+- A job whose worker is killed stays `RUNNING`; nothing recovers it yet.
+- Any handler failure is final (`DEAD`), with no retry.
+- Unreadable messages are logged and skipped, not sent to `jobs.dlq`.
+- Priorities have separate topics but share one pool of worker slots.
+
 ### Phase 2: Survive crashes (days 4 to 6)
 - Leases, heartbeats, reaper, fencing, retries, dead letters, cancel, list failed, requeue.
 - Priority lanes and a test for crash points 1 to 16.
@@ -393,7 +401,7 @@ To absorb normal variation around the arrival rate, send 1,020/sec. The 10 ms wo
 - Both environments use one machine, so these timestamps share a clock. With several machines, clock differences would need measuring first.
 - Same three runs as 6.2, using **every** first attempt in the measured window, not samples.
 - Report p50, p95, p99 and maximum, overall and by priority and runtime. Pass means overall p95 is under 100 ms in all three runs.
-- Main settings: relay wake-up (Postgres `NOTIFY` with a 20 ms fallback poll), Kafka `linger.ms` and consumer fetch wait.
+- Main settings: relay wake-up (a 10 ms poll when idle, which phase 0 showed is enough; `NOTIFY` would add a shared lock to every submit), Kafka `linger.ms` and consumer fetch wait.
 
 ### 6.4 Reliability: 50 forced crashes
 

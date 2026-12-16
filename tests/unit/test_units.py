@@ -1,0 +1,80 @@
+import json
+import logging
+import time
+import uuid
+
+import pytest
+from djs_api.schemas import MAX_PAYLOAD_BYTES, JobRequest
+from djs_api.store import request_hash
+from djs_common.ids import uuid7
+from djs_common.jobs import JOB_TYPES, all_topics, submit_topic
+from djs_common.log import JsonFormatter
+from djs_worker.handlers import HANDLERS, run_handler
+from djs_worker.store import Claimed, Effect
+from pydantic import ValidationError
+
+
+def job(job_type, payload):
+    return Claimed(id=uuid7(), attempt=1, job_type=job_type, payload=payload)
+
+
+def test_uuid7_is_valid_and_time_ordered():
+    a = uuid7()
+    time.sleep(0.002)
+    b = uuid7()
+    assert (a.version, a.variant) == (7, uuid.RFC_4122)
+    assert a < b
+
+
+def test_every_job_type_has_a_handler_and_topics():
+    assert set(JOB_TYPES) == set(HANDLERS)
+    for runtime in JOB_TYPES.values():
+        for priority in ("high", "normal", "low"):
+            assert submit_topic(runtime, priority) in all_topics()
+
+
+def test_request_hash_ignores_key_order_and_defaults():
+    a = JobRequest(job_type="bench.python", payload={"a": 1, "b": 2})
+    b = JobRequest(job_type="bench.python", priority="normal", payload={"b": 2, "a": 1})
+    c = JobRequest(job_type="bench.python", payload={"a": 1, "b": 3})
+    assert request_hash(a) == request_hash(b) != request_hash(c)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"job_type": "nope"},
+        {"job_type": "bench.python", "priority": "urgent"},
+        {"job_type": "bench.python", "max_attempts": 0},
+        {"job_type": "bench.python", "surprise": 1},
+        {"job_type": "bench.python", "payload": {"x": float("nan")}},
+        {"job_type": "bench.python", "payload": {"x": ["a\0b"]}},
+        {"job_type": "bench.python", "payload": {"x\0": 1}},
+        {"job_type": "bench.python", "payload": {"x": "\ud800"}},
+        {"job_type": "bench.python", "payload": {"x": "y" * MAX_PAYLOAD_BYTES}},
+    ],
+)
+def test_bad_requests_are_rejected(body):
+    with pytest.raises(ValidationError):
+        JobRequest.model_validate(body)
+
+
+def test_backslash_u0000_as_plain_text_is_allowed():
+    JobRequest(job_type="bench.python", payload={"x": "\\u0000"})
+
+
+async def test_ledger_credit_returns_its_effect():
+    effects = await run_handler(job("ledger.credit", {"account": "a1", "amount": 5}))
+    assert effects == [Effect("credit:a1", 5)]
+
+
+@pytest.mark.parametrize("payload", [{}, {"account": "a1", "amount": 0}])
+async def test_bad_payload_fails_in_the_handler(payload):
+    with pytest.raises(ValidationError):
+        await run_handler(job("ledger.credit", payload))
+
+
+def test_logs_are_json_with_extra_fields():
+    record = logging.makeLogRecord({"msg": "hi %s", "args": ("x",), "job_id": uuid7()})
+    line = json.loads(JsonFormatter("api", "v1").format(record))
+    assert line["msg"] == "hi x" and line["service"] == "api" and line["job_id"]
