@@ -12,6 +12,7 @@ import logging
 import asyncpg
 from confluent_kafka import Producer
 from djs_common.config import Settings
+from djs_common.crash import crash_point
 from djs_common.db import TRANSIENT_ERRORS
 
 log = logging.getLogger(__name__)
@@ -76,7 +77,9 @@ async def relay_once(conn: asyncpg.Connection, publisher, batch: int) -> int:
     async with conn.transaction():
         rows = sorted(await conn.fetch(TAKE, batch), key=lambda r: r["id"])
         if rows:
+            crash_point("relay.before_publish")
             await asyncio.to_thread(publisher.publish, rows)
+            crash_point("relay.after_publish")
     return len(rows)
 
 

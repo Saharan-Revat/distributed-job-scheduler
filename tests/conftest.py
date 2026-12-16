@@ -6,6 +6,7 @@ from pathlib import Path
 
 import asyncpg
 import pytest
+import redis
 
 # Use this project's own VM on a Mac, unless the caller chose a Docker host.
 _sock = Path.home() / ".colima/djs/docker.sock"
@@ -13,13 +14,14 @@ if "DOCKER_HOST" not in os.environ and _sock.exists():
     os.environ["DOCKER_HOST"] = f"unix://{_sock}"
     os.environ.setdefault("TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE", "/var/run/docker.sock")
 
+from djs_common.cache import create_redis
 from djs_common.config import Settings
 from djs_common.db import create_pool
 from djs_common.setup import create_topics, migrate
 from testcontainers.community.postgres import PostgresContainer
 from testcontainers.core.container import DockerContainer
 
-ROOT = Path(__file__).parents[2]
+ROOT = Path(__file__).parents[1]
 
 
 def retry(fn, seconds=60):
@@ -71,6 +73,22 @@ def kafka_bootstrap():
         yield bootstrap
 
 
+@pytest.fixture(scope="session")
+def redis_url():
+    with DockerContainer("redis:8-alpine").with_exposed_ports(6379) as container:
+        host, port = "127.0.0.1", int(container.get_exposed_port(6379))
+        retry(lambda: redis.Redis(host=host, port=port).ping())
+        yield f"redis://{host}:{port}/0"
+
+
+@pytest.fixture
+async def redis_client(redis_url):
+    client = create_redis(redis_url)
+    await client.flushall()
+    yield client
+    await client.aclose()
+
+
 @pytest.fixture
 async def pool(database_url):
     conn = await asyncpg.connect(database_url)
@@ -82,8 +100,8 @@ async def pool(database_url):
 
 
 @pytest.fixture
-def settings(database_url):
-    return Settings(database_url=database_url, service_version="test")
+def settings(database_url, redis_url):
+    return Settings(database_url=database_url, redis_url=redis_url, service_version="test")
 
 
 @pytest.fixture

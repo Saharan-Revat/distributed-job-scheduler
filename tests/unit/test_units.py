@@ -6,10 +6,12 @@ import uuid
 import pytest
 from djs_api.schemas import MAX_PAYLOAD_BYTES, JobRequest
 from djs_api.store import request_hash
+from djs_common.cache import IdempotencyCache
+from djs_common.config import Settings
 from djs_common.ids import uuid7
 from djs_common.jobs import JOB_TYPES, all_topics, submit_topic
 from djs_common.log import JsonFormatter
-from djs_worker.handlers import HANDLERS, run_handler
+from djs_worker.handlers import Handlers, PermanentError, is_retryable
 from djs_worker.store import Claimed, Effect
 from pydantic import ValidationError
 
@@ -27,7 +29,7 @@ def test_uuid7_is_valid_and_time_ordered():
 
 
 def test_every_job_type_has_a_handler_and_topics():
-    assert set(JOB_TYPES) == set(HANDLERS)
+    assert set(JOB_TYPES) == set(Handlers(Settings()).by_type)
     for runtime in JOB_TYPES.values():
         for priority in ("high", "normal", "low"):
             assert submit_topic(runtime, priority) in all_topics()
@@ -64,14 +66,24 @@ def test_backslash_u0000_as_plain_text_is_allowed():
 
 
 async def test_ledger_credit_returns_its_effect():
-    effects = await run_handler(job("ledger.credit", {"account": "a1", "amount": 5}))
+    effects = await Handlers(Settings()).run(job("ledger.credit", {"account": "a1", "amount": 5}))
     assert effects == [Effect("credit:a1", 5)]
 
 
 @pytest.mark.parametrize("payload", [{}, {"account": "a1", "amount": 0}])
 async def test_bad_payload_fails_in_the_handler(payload):
-    with pytest.raises(ValidationError):
-        await run_handler(job("ledger.credit", payload))
+    with pytest.raises(ValidationError) as e:
+        await Handlers(Settings()).run(job("ledger.credit", payload))
+    assert not is_retryable(e.value)
+
+
+def test_only_known_permanent_errors_skip_retries():
+    assert not is_retryable(PermanentError())
+    assert is_retryable(TimeoutError()) and is_retryable(RuntimeError())
+
+
+def test_cache_keys_do_not_collide():
+    assert IdempotencyCache._key("a:b", "c") != IdempotencyCache._key("a", "b:c")
 
 
 def test_logs_are_json_with_extra_fields():

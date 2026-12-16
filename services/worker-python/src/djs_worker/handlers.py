@@ -1,13 +1,26 @@
 """Job handlers. They return effects instead of writing them, so that the worker can
-commit the effects together with the job's completion."""
+commit the effects together with the job's completion.
+
+Handlers must not block the event loop: heartbeats run on it too.
+"""
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from typing import Any
 
-from pydantic import BaseModel, Field
+import httpx
+from djs_common.config import Settings
+from pydantic import BaseModel, Field, ValidationError
 
 from .store import Claimed, Effect
+
+
+class PermanentError(Exception):
+    """Trying again cannot help."""
+
+
+def is_retryable(error: Exception) -> bool:
+    # Unknown errors are retried: a wasted attempt costs less than a lost job.
+    return not isinstance(error, PermanentError | ValidationError)
 
 
 class LedgerCredit(BaseModel):
@@ -17,26 +30,50 @@ class LedgerCredit(BaseModel):
 
 class Bench(BaseModel):
     work_ms: float = Field(default=10, ge=0, le=600_000)
+    fail_attempts: int = Field(default=0, ge=0)  # fail this many times first
 
 
-async def ledger_credit(payload: dict[str, Any]) -> list[Effect]:
-    p = LedgerCredit.model_validate(payload)
-    return [Effect(f"credit:{p.account}", p.amount)]
+class HttpCall(BaseModel):
+    data: dict = Field(default_factory=dict)
 
 
-async def bench(payload: dict[str, Any]) -> list[Effect]:
-    await asyncio.sleep(Bench.model_validate(payload).work_ms / 1000)
-    return [Effect("bench", 1)]
+class Handlers:
+    def __init__(self, s: Settings):
+        self.http = httpx.AsyncClient(
+            base_url=s.downstream_url, timeout=s.downstream_timeout_seconds
+        )
+        self.by_type: dict[str, Callable[[Claimed], Awaitable[list[Effect]]]] = {
+            "ledger.credit": self.ledger_credit,
+            "bench.python": self.bench,
+            "http.call": self.http_call,
+        }
 
+    async def run(self, job: Claimed) -> list[Effect]:
+        handler = self.by_type.get(job.job_type)
+        if handler is None:
+            # Retryable: during a rollout a newer worker may know this type.
+            raise LookupError(f"no handler for job type {job.job_type}")
+        return await handler(job)
 
-HANDLERS: dict[str, Callable[[dict[str, Any]], Awaitable[list[Effect]]]] = {
-    "ledger.credit": ledger_credit,
-    "bench.python": bench,
-}
+    async def close(self) -> None:
+        await self.http.aclose()
 
+    async def ledger_credit(self, job: Claimed) -> list[Effect]:
+        p = LedgerCredit.model_validate(job.payload)
+        return [Effect(f"credit:{p.account}", p.amount)]
 
-async def run_handler(job: Claimed) -> list[Effect]:
-    handler = HANDLERS.get(job.job_type)
-    if handler is None:
-        raise LookupError(f"no handler for job type {job.job_type}")
-    return await handler(job.payload)
+    async def bench(self, job: Claimed) -> list[Effect]:
+        p = Bench.model_validate(job.payload)
+        await asyncio.sleep(p.work_ms / 1000)
+        if job.attempt <= p.fail_attempts:
+            raise RuntimeError(f"planned failure {job.attempt} of {p.fail_attempts}")
+        return [Effect("bench", 1)]
+
+    async def http_call(self, job: Claimed) -> list[Effect]:
+        """The job ID is the same on every attempt, so the other side can spot repeats."""
+        p = HttpCall.model_validate(job.payload)
+        r = await self.http.post("/calls", json=p.data, headers={"Idempotency-Key": str(job.id)})
+        if 400 <= r.status_code < 500 and r.status_code not in (408, 429):
+            raise PermanentError(f"downstream rejected the call: {r.status_code}")
+        r.raise_for_status()
+        return [Effect("http.call", 1)]

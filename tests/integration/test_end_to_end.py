@@ -8,7 +8,7 @@ from confluent_kafka import Producer
 from djs_common.db import TRANSIENT_ERRORS
 from djs_dispatcher.relay import KafkaPublisher, run_relay
 from djs_worker.store import JobStore
-from djs_worker.worker import Worker, create_consumer
+from djs_worker.worker import Worker
 
 
 async def wait_for(pool, sql, expected, seconds=40):
@@ -18,10 +18,10 @@ async def wait_for(pool, sql, expected, seconds=40):
 
 
 @pytest.fixture
-async def stack(pool, settings, kafka_bootstrap):
-    s = settings.model_copy(update={"kafka_bootstrap": kafka_bootstrap, "worker_slots": 8})
+async def stack(pool, settings, kafka_bootstrap, redis_client):
+    s = settings.model_copy(update={"kafka_bootstrap": kafka_bootstrap})
     stop = asyncio.Event()
-    worker = Worker(create_consumer(s), JobStore(pool, "w1", "test", 30), s)
+    worker = Worker(JobStore(pool, "w1", s), redis_client, s)
     tasks = [
         asyncio.create_task(run_relay(pool, KafkaPublisher(s), s, stop)),
         asyncio.create_task(worker.run(stop)),

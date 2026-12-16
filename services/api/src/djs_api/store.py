@@ -4,8 +4,11 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 import asyncpg
+from djs_common.cache import IdempotencyCache
+from djs_common.crash import crash_point
 from djs_common.ids import uuid7
 from djs_common.jobs import JOB_TYPES, JobMessage, submit_topic
+from djs_common.sql import OUTBOX, enqueue_values
 
 from .schemas import JobRequest
 
@@ -23,6 +26,39 @@ RETURNING job_id
 """
 
 
+# Waiting jobs stop at once. A running job only gets a request, and may finish first.
+CANCEL = """
+UPDATE jobs SET
+  status = CASE WHEN status = 'RUNNING' THEN status ELSE 'CANCELLED' END,
+  finished_at = CASE WHEN status = 'RUNNING' THEN NULL ELSE now() END,
+  next_run_at = NULL, cancel_requested = true, updated_at = now()
+WHERE id = $1 AND client_id = $2 AND status || '' IN ('QUEUED', 'RETRY_WAIT', 'RUNNING')
+RETURNING status
+"""
+
+# Attempt numbers keep rising, so old workers stay fenced out and history is kept.
+REQUEUE = f"""
+WITH d AS (
+  UPDATE jobs SET status = 'QUEUED', max_attempts = attempt + $3, finished_at = NULL,
+         cancel_requested = false, updated_at = now()
+  WHERE id = $1 AND client_id = $2 AND status || '' = 'DEAD'
+  RETURNING *)
+{OUTBOX}
+SELECT {enqueue_values("d", "'REQUEUE'")} FROM d
+RETURNING job_id
+"""
+REQUEUE_ATTEMPTS = 5
+
+LIST_DEAD = """
+SELECT id, job_type, runtime, priority, status, attempt, max_attempts, cancel_requested,
+       last_error_class, last_error, created_at, updated_at, finished_at
+FROM jobs
+WHERE client_id = $1 AND status = 'DEAD'
+  AND ($2::timestamptz IS NULL OR (finished_at, id) < ($2, $3::uuid))
+ORDER BY finished_at DESC, id DESC LIMIT $4
+"""
+
+
 class IdempotencyConflict(Exception):
     """The key was already used with a different request."""
 
@@ -33,10 +69,20 @@ def request_hash(req: JobRequest) -> bytes:
 
 
 async def submit(
-    pool: asyncpg.Pool, req: JobRequest, client_id: str, key: str, received_at: datetime
+    pool: asyncpg.Pool,
+    req: JobRequest,
+    client_id: str,
+    key: str,
+    received_at: datetime,
+    cache: IdempotencyCache | None = None,
 ) -> tuple[UUID, str, bool]:
     """Return (job ID, status, created). created is False when the key was seen before."""
+    cache = cache or IdempotencyCache(None)
     job_id, digest, runtime = uuid7(), request_hash(req), JOB_TYPES[req.job_type]
+    if await cache.get(client_id, key) and (
+        seen := await _find(pool, client_id, key, digest)  # a wrong hint finds nothing
+    ):
+        return seen
     message = JobMessage(
         schema_version=1,
         message_id=uuid7(),
@@ -47,6 +93,7 @@ async def submit(
         reason="SUBMIT",
         enqueued_at=datetime.now(UTC),
     )
+    crash_point("api.before_commit")
     created = await pool.fetchval(
         SUBMIT,
         job_id,
@@ -63,13 +110,23 @@ async def submit(
         message.model_dump(mode="json"),
         {"schema-version": "1"},
     )
+    crash_point("api.after_commit")
+    await cache.put(client_id, key, str(job_id))
     if created:
         return job_id, "QUEUED", True
+    return await _find(pool, client_id, key, digest)
+
+
+async def _find(
+    pool: asyncpg.Pool, client_id: str, key: str, digest: bytes
+) -> tuple[UUID, str, bool] | None:
     row = await pool.fetchrow(
         "SELECT id, status, request_hash FROM jobs WHERE client_id = $1 AND idempotency_key = $2",
         client_id,
         key,
     )
+    if row is None:
+        return None
     if row["request_hash"] != digest:
         raise IdempotencyConflict
     return row["id"], row["status"], False
@@ -77,7 +134,7 @@ async def submit(
 
 async def get(pool: asyncpg.Pool, client_id: str, job_id: UUID) -> dict | None:
     job = await pool.fetchrow(
-        """SELECT id, job_type, runtime, priority, status, attempt, max_attempts,
+        """SELECT id, job_type, runtime, priority, status, attempt, max_attempts, cancel_requested,
                   last_error_class, last_error, created_at, updated_at, finished_at
            FROM jobs WHERE id = $1 AND client_id = $2""",
         job_id,
@@ -92,3 +149,25 @@ async def get(pool: asyncpg.Pool, client_id: str, job_id: UUID) -> dict | None:
         job_id,
     )
     return {**job, "attempts": [dict(a) for a in attempts]}
+
+
+async def cancel(pool: asyncpg.Pool, client_id: str, job_id: UUID) -> str | None:
+    """Return the new status, or None if the job is missing or already finished."""
+    return await pool.fetchval(CANCEL, job_id, client_id)
+
+
+async def requeue(pool: asyncpg.Pool, client_id: str, job_id: UUID) -> bool:
+    return bool(await pool.fetchval(REQUEUE, job_id, client_id, REQUEUE_ATTEMPTS))
+
+
+async def status_of(pool: asyncpg.Pool, client_id: str, job_id: UUID) -> str | None:
+    return await pool.fetchval(
+        "SELECT status FROM jobs WHERE id = $1 AND client_id = $2", job_id, client_id
+    )
+
+
+async def list_dead(
+    pool: asyncpg.Pool, client_id: str, after: tuple[datetime, UUID] | None, limit: int
+) -> list[asyncpg.Record]:
+    at, job_id = after or (None, None)
+    return await pool.fetch(LIST_DEAD, client_id, at, job_id, limit)

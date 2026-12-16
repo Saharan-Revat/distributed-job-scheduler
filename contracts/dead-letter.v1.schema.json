@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DeadLetter v1",
+  "description": "Written to jobs.dlq. JOB_DEAD is a notice about a job whose record is in Postgres. UNREADABLE holds a message no worker could parse.",
+  "type": "object",
+  "required": ["schema_version", "message_id", "kind", "error_class", "error", "failed_at"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "message_id": {"type": "string", "format": "uuid"},
+    "kind": {"enum": ["JOB_DEAD", "UNREADABLE"]},
+    "error_class": {"type": "string"},
+    "error": {"type": "string"},
+    "failed_at": {"type": "string", "format": "date-time"},
+    "job_id": {"type": "string", "format": "uuid"},
+    "job_type": {"type": "string"},
+    "runtime": {"enum": ["python", "java"]},
+    "priority": {"enum": ["high", "normal", "low"]},
+    "attempt": {"type": "integer", "minimum": 0},
+    "source": {
+      "type": "object",
+      "required": ["topic", "partition", "offset"],
+      "properties": {
+        "topic": {"type": "string"},
+        "partition": {"type": "integer"},
+        "offset": {"type": "integer"}
+      }
+    },
+    "raw_base64": {"type": "string", "description": "First 64 KB of the original message"}
+  },
+  "oneOf": [
+    {"properties": {"kind": {"const": "JOB_DEAD"}}, "required": ["job_id", "job_type", "runtime", "priority", "attempt"]},
+    {"properties": {"kind": {"const": "UNREADABLE"}}, "required": ["source", "raw_base64"]}
+  ]
+}

@@ -9,6 +9,8 @@ x-python: &python
   environment: &env
     DJS_DATABASE_URL: postgresql://djs:djs@postgres:5432/djs
     DJS_KAFKA_BOOTSTRAP: kafka:9092
+    DJS_REDIS_URL: redis://redis:6379/0
+    DJS_DOWNSTREAM_URL: http://stub-downstream:8090
   restart: unless-stopped
   depends_on:
     setup: { condition: service_completed_successfully }
@@ -54,6 +56,17 @@ services:
       interval: 2s
       retries: 30
 
+  # Nothing is saved to disk: losing Redis only makes recovery slower.
+  redis:
+    image: redis:8-alpine
+    command: redis-server --save "" --appendonly no --maxmemory 128mb --maxmemory-policy volatile-ttl
+    mem_limit: 192m
+    restart: unless-stopped
+    healthcheck:
+      test: redis-cli ping
+      interval: 2s
+      retries: 30
+
   setup:
     <<: *python
     command: python -m djs_common.setup
@@ -74,12 +87,18 @@ services:
   dispatcher:
     <<: *python
     command: python -m djs_dispatcher
+    scale: 2
     stop_grace_period: 20s
 
   worker-python:
     <<: *python
     command: python -m djs_worker
+    scale: 2
     stop_grace_period: 30s
+
+  stub-downstream:
+    <<: *python
+    command: python -m djs_stub
 
 volumes:
   pg-data:

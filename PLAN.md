@@ -1,6 +1,6 @@
 # Distributed Job Scheduler: Implementation Plan
 
-Status: phases 0 and 1 done; phase 2 next. Started: 2026-12-15.
+Status: phases 0 to 2 done; phase 3 next. Started: 2026-12-15.
 
 ## 0. Starting point and decisions
 
@@ -209,9 +209,11 @@ stateDiagram-v2
 ### 3.2 Leases and heartbeats
 
 - The worker ID is new for **every process start**, so a restarted container cannot renew its dead predecessor's lease.
-- Postgres lease: 30 seconds, renewed every 10 seconds with one update per worker.
+- Postgres lease: 30 seconds, renewed every 10 seconds with one update per worker. Only jobs the process is really running are renewed, so a job whose claim reply was lost is still recovered.
 - Redis heartbeat: every second, expiring after 5 seconds. This allows recovery in seconds instead of waiting for the lease.
 - The reaper acts early only if a heartbeat is missing on two checks in a row **and** Redis has been healthy for at least 30 seconds. Otherwise a Redis restart would make every worker look dead.
+- A live worker that cannot reach Redis is taken over early only once. After that only its lease counts, so its jobs do not burn through their attempts.
+- A killed worker keeps its Kafka partitions until its session ends, so that limit is 6 seconds instead of the default 45.
 - A wrong guess causes extra work, not a duplicate database effect, because of rule 3.
 - **Redis never decides correctness.** Its leader lock avoids repeated scans, and row locks keep two reapers safe.
 
@@ -228,11 +230,11 @@ Retry delay: random between 0 and `min(5 min, 1 s × 2^(attempt-1))`. Validation
 | 5 | Worker after poll, before claim commits | Still `QUEUED`, offset not committed | Kafka redelivers |
 | 6 | Worker after claim, before offset commit | `RUNNING` with lease | Redelivered message is rejected; reaper recovers the job |
 | 7 | Worker during the handler | `RUNNING` with lease | Reaper records `ABANDONED` and schedules a retry |
-| 8 | Worker during the finish transaction | Rolled back | Same as 7; no effect saved |
+| 8 | Worker during the finish statement | Fully done or not at all | Postgres may still complete it after the worker dies. If not, same as 7 |
 | 9 | Worker after finish commits | `SUCCEEDED` | Nothing to do |
 | 10 | Worker after an **outside** call, before finish | Outside effect may exist | Retry sends the same idempotency key. Without support on the other side, duplication is possible |
 | 11 | Worker freezes, then wakes after its job was retried | Newer attempt exists | Its finish changes no rows and rolls back |
-| 12 | Connection lost during finish commit | Unknown | Worker re-reads the row; if it cannot, the lease decides |
+| 12 | Connection lost during finish commit | Unknown | Worker sends the finish again; if the first one worked, the second changes nothing |
 | 13 | Worker while recording a failure | `RUNNING` with lease | Same as 7 |
 | 14 | Reaper or promoter mid-transaction | Rolled back | Next pass repeats it |
 | 15 | Job that kills every worker | Attempts keep rising | `DEAD` after the maximum |
@@ -307,7 +309,7 @@ Each phase ends in a demo. CI starts in phase 1.
 
 **Result (2026-12-15):** the demo passes: 100 jobs accepted with Kafka stopped, and all 100 finished with one effect each after it returned. The stack also came through a 25-second Kafka outage, repeated Postgres restarts and a graceful worker stop without losing a job. These are functional checks, not benchmarks.
 
-Known gaps until phase 2:
+Known gaps at the end of phase 1 (all closed in phase 2):
 - A job whose worker is killed stays `RUNNING`; nothing recovers it yet.
 - Any handler failure is final (`DEAD`), with no retry.
 - Unreadable messages are logged and skipped, not sent to `jobs.dlq`.
@@ -317,6 +319,10 @@ Known gaps until phase 2:
 - Leases, heartbeats, reaper, fencing, retries, dead letters, cancel, list failed, requeue.
 - Priority lanes and a test for crash points 1 to 16.
 - **Demo:** `kill -9` a worker mid-job. Another finishes it, with two attempts and one effect.
+
+**Result (2026-12-16):** the demo passes. Tests kill real processes at crash points 1 to 11 and 13 to 16; 12 and the lost-message case (17) are simulated, and 19 runs with no Redis. In one larger functional check, eight workers were killed while running 20 to 34 jobs each, and all 1,500 jobs finished with one effect each. This is not the phase 6 benchmark: the load was a fixed batch and kills were not checked for exit code 137.
+
+To tune in phase 6: recovered jobs share the 4 retry slots per worker. In that check, with 2-second jobs and kills every few seconds, they waited a median of 27 seconds and at most 67 after the crash was detected.
 
 ### Phase 3: Java worker (days 7 to 8)
 - Same rules in Java, the shared contract tests, and the same crash tests run against both workers.

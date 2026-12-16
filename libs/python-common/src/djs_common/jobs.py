@@ -23,6 +23,7 @@ class Runtime(StrEnum):
 JOB_TYPES: dict[str, Runtime] = {
     "ledger.credit": Runtime.python,
     "bench.python": Runtime.python,
+    "http.call": Runtime.python,
 }
 
 PARTITIONS = 6

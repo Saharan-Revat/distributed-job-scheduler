@@ -1,23 +1,40 @@
+import base64
 import logging
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
+from djs_common.cache import IdempotencyCache, create_redis
 from djs_common.config import Settings
 from djs_common.db import TRANSIENT_ERRORS, create_pool
 from djs_common.log import setup_logging
-from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from . import store
-from .schemas import JobAccepted, JobRequest, JobView
+from .schemas import JobAccepted, JobPage, JobRequest, JobView
 
 log = logging.getLogger(__name__)
 
 # Printable ASCII only, so a key can always be stored and logged.
 Key = Annotated[str, Header(min_length=1, max_length=200, pattern=r"^[\x21-\x7e]+$")]
+
+
+def encode_cursor(at: datetime, job_id: UUID) -> str:
+    return base64.urlsafe_b64encode(f"{at.isoformat()}|{job_id}".encode()).decode()
+
+
+def decode_cursor(cursor: str) -> tuple[datetime, UUID]:
+    try:
+        at, job_id = base64.urlsafe_b64decode(cursor).decode().split("|")
+        parsed = datetime.fromisoformat(at)
+        if parsed.tzinfo is None:
+            raise ValueError("no timezone")
+        return parsed, UUID(job_id)
+    except ValueError:
+        raise HTTPException(422, "invalid cursor") from None
 
 
 class ReceivedAt:
@@ -39,7 +56,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         setup_logging("api", s.service_version, s.log_level)
         app.state.pool = await create_pool(s.database_url, s.db_pool_size)
+        redis = create_redis(s.redis_url)
+        app.state.cache = IdempotencyCache(redis)
         yield
+        await redis.aclose()
         await app.state.pool.close()
 
     app = FastAPI(title="Distributed Job Scheduler", version=s.service_version, lifespan=lifespan)
@@ -72,7 +92,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ):
         try:
             job_id, status, created = await store.submit(
-                app.state.pool, req, x_client_id, idempotency_key, request.state.received_at
+                app.state.pool,
+                req,
+                x_client_id,
+                idempotency_key,
+                request.state.received_at,
+                app.state.cache,
             )
         except store.IdempotencyConflict:
             raise HTTPException(
@@ -89,6 +114,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if job is None:
             raise HTTPException(404, "job not found")
         return job
+
+    # Only failed jobs can be listed; other states would need indexes on the busiest rows.
+    @app.get("/v1/jobs", response_model=JobPage)
+    async def list_jobs(
+        status: Literal["DEAD"],
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+        cursor: str | None = None,
+        x_client_id: Key = "default",
+    ):
+        after = decode_cursor(cursor) if cursor else None
+        rows = await store.list_dead(app.state.pool, x_client_id, after, limit + 1)
+        page = rows[:limit]
+        more = len(rows) > limit
+        return {
+            "jobs": [dict(r) for r in page],
+            "next_cursor": encode_cursor(page[-1]["finished_at"], page[-1]["id"]) if more else None,
+        }
+
+    async def explain_refusal(client_id: str, job_id: UUID, action: str) -> HTTPException:
+        status = await store.status_of(app.state.pool, client_id, job_id)
+        if status is None:
+            return HTTPException(404, "job not found")
+        return HTTPException(409, f"cannot {action} a job that is {status}")
+
+    @app.post("/v1/jobs/{job_id}/cancel", status_code=202, response_model=JobAccepted)
+    async def cancel_job(job_id: UUID, x_client_id: Key = "default"):
+        status = await store.cancel(app.state.pool, x_client_id, job_id)
+        if status is None:
+            if await store.status_of(app.state.pool, x_client_id, job_id) != "CANCELLED":
+                raise await explain_refusal(x_client_id, job_id, "cancel")
+            status = "CANCELLED"  # repeating a cancel is fine
+        return JobAccepted(id=job_id, status=status)
+
+    @app.post("/v1/jobs/{job_id}/requeue", status_code=202, response_model=JobAccepted)
+    async def requeue_job(job_id: UUID, x_client_id: Key = "default"):
+        if not await store.requeue(app.state.pool, x_client_id, job_id):
+            raise await explain_refusal(x_client_id, job_id, "requeue")
+        return JobAccepted(id=job_id, status="QUEUED")
 
     @app.get("/healthz")
     async def healthz():

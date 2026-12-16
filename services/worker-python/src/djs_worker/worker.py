@@ -7,23 +7,32 @@ and this one rejoins later. That is safe for the same reason.
 """
 
 import asyncio
+import base64
+import json
 import logging
 import os
 import socket
+import time
 from collections import deque
 from datetime import UTC, datetime
+from uuid import UUID
 
-from confluent_kafka import Consumer, KafkaError, KafkaException, Message, TopicPartition
+from confluent_kafka import Consumer, KafkaError, KafkaException, Message, Producer, TopicPartition
+from djs_common.cache import HEARTBEAT, REDIS_ERRORS
 from djs_common.config import Settings
+from djs_common.crash import crash_point
 from djs_common.db import TRANSIENT_ERRORS
 from djs_common.ids import uuid7
-from djs_common.jobs import JobMessage, Priority, Runtime, submit_topic
+from djs_common.jobs import DLQ_TOPIC, JobMessage, Priority, Runtime, retry_topic, submit_topic
 from pydantic import ValidationError
+from redis.asyncio import Redis
 
-from .handlers import run_handler
+from .handlers import Handlers, is_retryable
 from .store import Claimed, JobStore
 
 log = logging.getLogger(__name__)
+KAFKA_LOG = logging.getLogger("librdkafka")
+RAW_LIMIT = 64 * 1024
 
 
 def new_worker_id() -> str:
@@ -31,38 +40,233 @@ def new_worker_id() -> str:
     return f"python-{socket.gethostname()}-{os.getpid()}-{uuid7().hex[-8:]}"
 
 
-def create_consumer(s: Settings) -> Consumer:
+def _kafka_base(s: Settings) -> dict:
+    return {
+        "bootstrap.servers": s.kafka_bootstrap,
+        "allow.auto.create.topics": False,
+        "reconnect.backoff.ms": 250,  # fewer log lines while Kafka is down
+        "reconnect.backoff.max.ms": 2000,
+    }
+
+
+def create_consumer(s: Settings, lane: str) -> Consumer:
     return Consumer(
         {
-            "bootstrap.servers": s.kafka_bootstrap,
-            "group.id": "djs-worker-python",
+            **_kafka_base(s),
+            "group.id": f"djs-worker-python-{lane}",  # so lanes rebalance on their own
             "auto.offset.reset": "earliest",
             "enable.auto.offset.store": False,  # stored by hand, after the claim
             "enable.auto.commit": True,  # commits only what was stored
             "auto.commit.interval.ms": 1000,
             "partition.assignment.strategy": "cooperative-sticky",
             "fetch.wait.max.ms": 50,
-            "allow.auto.create.topics": False,
-            "reconnect.backoff.ms": 250,  # fewer log lines while Kafka is down
-            "reconnect.backoff.max.ms": 2000,
+            # A killed worker keeps its partitions until this runs out, and jobs sent
+            # to them wait. The default is 45 seconds; 6 is the lowest Kafka allows.
+            "session.timeout.ms": 6000,
+            "heartbeat.interval.ms": 2000,
         },
-        logger=logging.getLogger("librdkafka"),
+        logger=KAFKA_LOG,
     )
 
 
+class DeadLetters:
+    """Sends messages that cannot be parsed to the dead-letter topic."""
+
+    def __init__(self, s: Settings):
+        self.producer = Producer(
+            {
+                **_kafka_base(s),
+                "acks": "all",
+                "enable.idempotence": True,
+                "delivery.timeout.ms": s.kafka_delivery_timeout_ms,
+                "request.timeout.ms": min(5000, s.kafka_delivery_timeout_ms),
+            },
+            logger=KAFKA_LOG,
+        )
+        self.flush_seconds = s.kafka_delivery_timeout_ms / 1000 + 5
+
+    def send(self, bad: list[tuple[Message, str]]) -> bool:
+        """Blocking. True only if Kafka has acknowledged every message."""
+        results = []
+        for msg, error in bad:
+            body = {
+                "schema_version": 1,
+                "message_id": str(uuid7()),
+                "kind": "UNREADABLE",
+                "error_class": "UnreadableMessage",
+                "error": error[:2000],
+                "failed_at": datetime.now(UTC).isoformat(),
+                "source": {
+                    "topic": msg.topic(),
+                    "partition": msg.partition(),
+                    "offset": msg.offset(),
+                },
+                "raw_base64": base64.b64encode((msg.value() or b"")[:RAW_LIMIT]).decode(),
+            }
+            self.producer.produce(
+                DLQ_TOPIC,
+                value=json.dumps(body).encode(),
+                headers=[("schema-version", "1")],
+                on_delivery=lambda err, _msg: results.append(err),
+            )
+        self.producer.flush(self.flush_seconds)
+        return len(results) == len(bad) and not any(results)
+
+
 class Worker:
-    def __init__(self, consumer: Consumer, store: JobStore, s: Settings):
-        self.consumer = consumer
+    def __init__(self, store: JobStore, redis: Redis, s: Settings):
         self.store = store
-        self.slots = s.worker_slots
-        self.lease_seconds = s.lease_seconds
-        self.grace = s.shutdown_grace_seconds
+        self.redis = redis
+        self.s = s
+        self.handlers = Handlers(s)
+        self.dead_letters = DeadLetters(s)
+        self.active: dict[tuple[UUID, int], asyncio.Task] = {}  # attempt -> its handler
+        self.stopped_for: dict[tuple[UUID, int], str] = {}
+        python = Runtime.python
+        self.lanes = [
+            Lane(self, "high", submit_topic(python, Priority.high), s.slots_high),
+            Lane(self, "normal", submit_topic(python, Priority.normal), s.slots_normal),
+            Lane(self, "low", submit_topic(python, Priority.low), s.slots_low),
+            Lane(self, "retry", retry_topic(python), s.slots_retry),
+        ]
+
+    async def run(self, stop: asyncio.Event) -> None:
+        await self._beat()  # be visibly alive before claiming anything
+        async with asyncio.TaskGroup() as background:
+            helpers = [
+                background.create_task(self._heartbeat_loop()),
+                background.create_task(self._ownership_loop()),
+            ]
+            log.info("worker started", extra={"worker_id": self.store.worker_id})
+            try:
+                async with asyncio.TaskGroup() as lanes:
+                    for lane in self.lanes:
+                        lanes.create_task(lane.run(stop))
+            finally:
+                # Leases stay alive until the last job is done or given up.
+                for task in helpers:
+                    task.cancel()
+        try:
+            # Jobs that did not finish in time are recovered at once, not after the lease.
+            await self.redis.delete(HEARTBEAT + self.store.worker_id)
+        except REDIS_ERRORS:
+            pass
+        await self.handlers.close()
+        log.info("worker stopped", extra={"worker_id": self.store.worker_id})
+
+    async def _beat(self) -> bool:
+        ttl = int(self.s.heartbeat_ttl_seconds * 1000)
+        try:
+            await self.redis.set(HEARTBEAT + self.store.worker_id, "1", px=ttl)
+            return True
+        except REDIS_ERRORS as e:
+            self.last_redis_error = repr(e)
+            return False
+
+    async def _heartbeat_loop(self) -> None:
+        healthy = True
+        while True:
+            ok = await self._beat()
+            if ok != healthy:
+                if ok:
+                    log.info("heartbeat restored")
+                else:
+                    log.warning("heartbeat failed", extra={"error": self.last_redis_error})
+                healthy = ok
+            await asyncio.sleep(self.s.heartbeat_seconds)
+
+    async def _ownership_loop(self) -> None:
+        """Renew leases, and stop handlers whose job was cancelled or taken over."""
+        renewed = 0.0
+        while True:
+            await asyncio.sleep(self.s.heartbeat_seconds)
+            mine = dict(self.active)
+            if not mine:
+                continue
+            # A new job starts with a full lease, so renewing all on one clock is enough.
+            renew = time.monotonic() - renewed >= self.s.lease_seconds / 3
+            try:
+                owned = await self.store.owned([job_id for job_id, _ in mine], renew)
+            except TRANSIENT_ERRORS as e:
+                log.warning("lease check failed; will retry", extra={"error": repr(e)})
+                continue
+            if renew:
+                renewed = time.monotonic()
+            for attempt, handler in mine.items():
+                if handler.done():
+                    continue
+                if attempt not in owned:
+                    self.stopped_for[attempt] = "lost"
+                elif owned[attempt]:
+                    self.stopped_for[attempt] = "cancelled"
+                else:
+                    continue
+                handler.cancel()
+
+    async def run_job(self, job: Claimed) -> None:
+        crash_point("worker.in_handler")
+        started, key = datetime.now(UTC), (job.id, job.attempt)
+        fields = {"job_id": job.id, "attempt": job.attempt, "job_type": job.job_type}
+        handler = self.active[key] = asyncio.create_task(self.handlers.run(job))
+        try:
+            try:
+                effects = await handler
+                crash_point("worker.after_handler")
+                owned = await self._record(
+                    lambda: self.store.succeed(job, started, effects), fields
+                )
+                crash_point("worker.after_finish")
+            except asyncio.CancelledError:
+                if not handler.cancelled():  # the worker itself is shutting down
+                    handler.cancel()
+                    raise
+                owned = None
+                if self.stopped_for.get(key) == "cancelled":
+                    owned = await self._record(lambda: self.store.cancelled(job, started), fields)
+                log.info("job stopped", extra={**fields, "reason": self.stopped_for.get(key)})
+            except Exception as error:  # from the handler, or effects Postgres rejected
+                crash_point("worker.before_fail")
+                retryable = is_retryable(error)
+                owned = await self._record(
+                    lambda error=error: self.store.fail(job, started, error, retryable), fields
+                )
+                log.warning(
+                    "job failed", extra={**fields, "error": repr(error), "new_status": owned}
+                )
+            if owned is False:
+                log.warning("result discarded; attempt no longer owns the job", extra=fields)
+        finally:
+            self.active.pop(key, None)
+            self.stopped_for.pop(key, None)
+
+    async def _record(self, write, fields: dict):
+        """Retry while the lease could still be ours. After that, lease recovery owns the job.
+
+        If the connection drops during a commit, we cannot know whether it worked.
+        Writing again is safe: the second write matches no row.
+        """
+        deadline = time.monotonic() + self.s.lease_seconds
+        while True:
+            try:
+                return await write()
+            except TRANSIENT_ERRORS as e:
+                if time.monotonic() > deadline:
+                    log.error("result not recorded", extra={**fields, "error": repr(e)})
+                    return None
+                await asyncio.sleep(0.5)
+
+
+class Lane:
+    """One priority level with its own consumer and its own fixed number of slots."""
+
+    def __init__(self, worker: Worker, name: str, topic: str, slots: int):
+        self.worker, self.name, self.topic, self.slots = worker, name, topic, slots
+        self.consumer = create_consumer(worker.s, name)
         self.running: set[asyncio.Task] = set()
         self.pending: deque[Message] = deque()  # read from Kafka, not claimed yet
 
     async def run(self, stop: asyncio.Event) -> None:
-        self.consumer.subscribe([submit_topic(Runtime.python, p) for p in Priority])
-        log.info("worker started", extra={"worker_id": self.store.worker_id})
+        self.consumer.subscribe([self.topic])
         try:
             while not stop.is_set():
                 if len(self.running) >= self.slots:
@@ -75,13 +279,14 @@ class Worker:
                     await self._claim_and_start(free)
         finally:
             if self.running:
-                _, left = await asyncio.wait(self.running, timeout=self.grace)
+                grace = self.worker.s.shutdown_grace_seconds
+                _, left = await asyncio.wait(self.running, timeout=grace)
                 if left:
                     log.warning("stopped with jobs still running", extra={"count": len(left)})
                 for task in left:
                     task.cancel()
+                await asyncio.gather(*left, return_exceptions=True)
             await asyncio.to_thread(self.consumer.close)
-            log.info("worker stopped", extra={"worker_id": self.store.worker_id})
 
     def _fetch(self, limit: int) -> list[Message]:
         # consume(n, timeout) waits for all n messages, which would delay the first.
@@ -99,37 +304,45 @@ class Worker:
         return good
 
     async def _claim_and_start(self, free: int) -> None:
+        """Start the waiting jobs. On any failure the messages stay pending, so their
+        offsets are not committed and nothing is lost."""
         batch = [self.pending[i] for i in range(min(free, len(self.pending)))]
-        ids = []
+        ids, bad = [], []
         for msg in batch:
             try:
                 ids.append(JobMessage.model_validate_json(msg.value() or b"").job_id)
             except ValidationError as e:
-                # Phase 2 sends these to jobs.dlq.
-                log.error(
-                    "unreadable message skipped",
-                    extra={
-                        "topic": msg.topic(),
-                        "partition": msg.partition(),
-                        "offset": msg.offset(),
-                        "error": str(e),
-                    },
-                )
+                bad.append((msg, str(e)))
+        crash_point("worker.before_claim")
+        if bad:
+            log.error("unreadable messages", extra={"topic": self.topic, "count": len(bad)})
+            if not await asyncio.to_thread(self.worker.dead_letters.send, bad):
+                log.warning("dead-letter write failed; will retry")
+                await asyncio.sleep(1)
+                return
         try:
-            claimed = await self.store.claim(ids) if ids else []
+            claimed = await self.worker.store.claim(ids) if ids else []
         except TRANSIENT_ERRORS as e:
             log.warning("claim failed; will retry", extra={"error": repr(e)})
             await asyncio.sleep(1)
-            return  # messages stay pending and their offsets stay uncommitted
+            return
+        if claimed:
+            crash_point("worker.after_claim")
         for _ in batch:
             self.pending.popleft()
         for job in claimed:
-            task = asyncio.create_task(self._run_job(job))
+            task = asyncio.create_task(self.worker.run_job(job))
             self.running.add(task)
-            task.add_done_callback(self.running.discard)
+            task.add_done_callback(self._job_done)
         if len(claimed) < len(ids):
             log.info("skipped jobs not waiting", extra={"count": len(ids) - len(claimed)})
         self._store_offsets(batch)
+
+    def _job_done(self, task: asyncio.Task) -> None:
+        self.running.discard(task)
+        if not task.cancelled() and task.exception():
+            # The lease is no longer renewed, so the reaper recovers the job.
+            log.error("job result could not be recorded", exc_info=task.exception())
 
     def _store_offsets(self, batch: list[Message]) -> None:
         last = {(m.topic(), m.partition()): m.offset() + 1 for m in batch}
@@ -140,29 +353,3 @@ class Worker:
                 # The partition moved to another worker, which will see these messages
                 # again and have its claims rejected.
                 log.info("offset not stored", extra={"topic": topic, "error": str(e)})
-
-    async def _run_job(self, job: Claimed) -> None:
-        started = datetime.now(UTC)
-        fields = {"job_id": job.id, "attempt": job.attempt, "job_type": job.job_type}
-        try:
-            effects = await run_handler(job)
-            owned = await self._record(lambda: self.store.succeed(job, started, effects), fields)
-        except Exception as error:  # from the handler, or effects Postgres rejected
-            log.warning("job failed", extra={**fields, "error": repr(error)})
-            owned = await self._record(
-                lambda error=error: self.store.fail(job, started, error), fields
-            )
-        if owned is False:
-            log.warning("result discarded; attempt no longer owns the job", extra=fields)
-
-    async def _record(self, write, fields: dict) -> bool | None:
-        """Retry while the lease could still be ours. After that, lease recovery owns the job."""
-        deadline = asyncio.get_running_loop().time() + self.lease_seconds
-        while True:
-            try:
-                return await write()
-            except TRANSIENT_ERRORS as e:
-                if asyncio.get_running_loop().time() > deadline:
-                    log.error("result not recorded", extra={**fields, "error": repr(e)})
-                    return None
-                await asyncio.sleep(0.5)

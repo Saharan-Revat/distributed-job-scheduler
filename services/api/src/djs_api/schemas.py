@@ -65,7 +65,7 @@ class Attempt(BaseModel):
     error: str | None
 
 
-class JobView(BaseModel):
+class JobSummary(BaseModel):
     id: UUID
     job_type: str
     runtime: str
@@ -73,9 +73,18 @@ class JobView(BaseModel):
     status: str
     attempt: int
     max_attempts: int
+    cancel_requested: bool
     last_error_class: str | None
     last_error: str | None
     created_at: datetime
     updated_at: datetime
     finished_at: datetime | None
+
+
+class JobView(JobSummary):
     attempts: list[Attempt]
+
+
+class JobPage(BaseModel):
+    jobs: list[JobSummary]
+    next_cursor: str | None
