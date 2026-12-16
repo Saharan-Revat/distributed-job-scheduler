@@ -385,6 +385,10 @@ async def test_long_job_outlives_its_first_lease(start, rt, pool, submit):
 async def test_low_priority_backlog_does_not_block_high(start, rt, pool, submit):
     start("djs_dispatcher")
     start(rt.worker)
+    # Joining Kafka can take seconds after an earlier test killed a worker, and each lane
+    # joins on its own. Wait for the high lane, so that the limit below measures only the queue.
+    warm_up = await submit(key="warm-up", **rt.bench(work_ms=1), priority="high")
+    await until(pool, "SELECT status FROM jobs WHERE id = $1", "SUCCEEDED", warm_up)
     for i in range(30):
         await submit(key=f"low{i}", **rt.bench(work_ms=3000), priority="low")
     await until(pool, "SELECT count(*) FROM jobs WHERE status = 'RUNNING'", 4)

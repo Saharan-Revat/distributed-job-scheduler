@@ -21,6 +21,7 @@ djs-stub = { workspace = true }
 dev = [
   "djs-common", "djs-api", "djs-dispatcher", "djs-worker", "djs-stub",
   "pytest", "pytest-asyncio", "testcontainers", "httpx", "jsonschema", "ruff",
+  "pytest-github-actions-annotate-failures",  # names the failed tests on the run page
 ]
 
 [tool.pytest.ini_options]
