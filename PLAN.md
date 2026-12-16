@@ -1,6 +1,6 @@
 # Distributed Job Scheduler: Implementation Plan
 
-Status: phases 0 to 2 done; phase 3 next. Started: 2026-12-15.
+Status: phases 0 to 3 done; phase 4 next. Started: 2026-12-15.
 
 ## 0. Starting point and decisions
 
@@ -327,6 +327,14 @@ To tune in phase 6: recovered jobs share the 4 retry slots per worker. In that c
 ### Phase 3: Java worker (days 7 to 8)
 - Same rules in Java, the shared contract tests, and the same crash tests run against both workers.
 - **Demo:** Python and Java jobs finish side by side; killing either runtime does not affect the other.
+
+**Result (2026-12-16):** the demo passes. With every worker of one language killed, 50 jobs of the other finished while the killed side's 50 waited, then finished after a restart.
+- Both workers run the same SQL. The Java files are exported from the Python worker, and a test fails if they differ.
+- The crash tests run against both workers, with two exceptions. Test 10 is Python only, because only Python has a job type that makes outside calls. Test 12 simulates the lost reply in each worker's own tests, and the Java one uses a stand-in for the database.
+- In a larger functional check, four Python and four Java workers were killed and all 1,500 jobs finished with one effect each. Like phase 2's, this is not the phase 6 benchmark: some kills came late, when a worker had only one to four jobs left.
+- A new test found a phase 2 bug in the Python worker: with every slot busy it stopped polling Kafka, so a newly started worker got no partitions in a 20-second check. Both workers now keep polling with their partitions paused.
+- Stopping workers now give up their partitions before they wait for running jobs.
+- After start-up, with no load, each Java worker used about 145 MB and each Python worker about 45 MB.
 
 ### Phase 4: See what happened (days 9 to 10)
 - Tracing from API to worker, JSON logs with `trace_id` and `job_id`, metrics, two dashboards.

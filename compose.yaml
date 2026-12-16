@@ -96,6 +96,20 @@ services:
     scale: 2
     stop_grace_period: 30s
 
+  worker-java:
+    image: djs-worker-java:${VERSION:-dev}
+    build:
+      context: .
+      dockerfile: Dockerfile.java
+      args: { VERSION: "${VERSION:-dev}" }
+    environment: *env
+    scale: 2
+    mem_limit: 384m
+    stop_grace_period: 35s
+    restart: unless-stopped
+    depends_on:
+      setup: { condition: service_completed_successfully }
+
   stub-downstream:
     <<: *python
     command: python -m djs_stub

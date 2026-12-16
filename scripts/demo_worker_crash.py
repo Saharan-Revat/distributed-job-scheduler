@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.12"
 # ///
-"""Phase 2 demo: kill -9 workers while they run jobs, then check every job.
+"""Kill -9 Python and Java workers in turn while they run jobs, then check every job.
 
 This is a functional check, not the phase 6 reliability benchmark.
 """
@@ -40,8 +40,8 @@ def call(path, body=None, key=None):
         return json.load(r)
 
 
-def kill_busy_worker(mine, rng, killed):
-    """SIGKILL a worker that is running at least one of our jobs; return how many it had."""
+def kill_busy_worker(runtime, mine, rng, killed):
+    """SIGKILL a worker that is running some of our jobs; return it and how many it had."""
     busy = {
         w: int(n)
         for w, n in sql(
@@ -49,7 +49,7 @@ def kill_busy_worker(mine, rng, killed):
         )
     }
     # Worker IDs look like python-<container id>-<pid>-<random>.
-    alive = docker("compose", "ps", "-q", "worker-python").split()
+    alive = docker("compose", "ps", "-q", f"worker-{runtime}").split()
     choices = [
         (w, c) for w in busy for c in alive if c.startswith(w.split("-")[1]) and w not in killed
     ]
@@ -68,19 +68,25 @@ def kill_busy_worker(mine, rng, killed):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--jobs", type=int, default=20)
-    ap.add_argument("--kills", type=int, default=1)
-    ap.add_argument("--work-ms", type=int, default=5000)
+    ap.add_argument("--jobs", type=int, default=40)
+    ap.add_argument("--kills", type=int, default=2)
+    ap.add_argument("--work-ms", type=int, default=12_000)
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     rng, run = random.Random(a.seed), uuid.uuid4().hex[:8]
 
-    print(f"1. Submitting {a.jobs} jobs of {a.work_ms} ms")
-    body = {"job_type": "bench.python", "payload": {"work_ms": a.work_ms}}
+    print(f"1. Submitting {a.jobs} jobs of {a.work_ms} ms, half Python and half Java")
+    runtimes, payload = ("python", "java"), {"work_ms": a.work_ms}
     ids = [
-        call("/v1/jobs", {**body, "priority": rng.choice(["high", "normal", "low"])}, f"{run}-{i}")[
-            "id"
-        ]
+        call(
+            "/v1/jobs",
+            {
+                "job_type": f"bench.{runtimes[i % 2]}",
+                "payload": payload,
+                "priority": rng.choice(["high", "normal", "low"]),
+            },
+            f"{run}-{i}",
+        )["id"]
         for i in range(a.jobs)
     ]
     mine = "id IN (" + ",".join(f"'{i}'" for i in ids) + ")"
@@ -90,7 +96,7 @@ def main():
     kills, deadline = 0, time.time() + 60 + 30 * a.kills
     while kills < a.kills and time.time() < deadline:
         time.sleep(rng.uniform(1, 3))
-        if hit := kill_busy_worker(mine, rng, killed):
+        if hit := kill_busy_worker(runtimes[kills % 2], mine, rng, killed):
             kills += 1
             killed.add(hit[0])
             print(f"2. kill -9 {hit[0]} while it ran {hit[1]} jobs ({kills}/{a.kills})")

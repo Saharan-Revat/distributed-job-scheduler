@@ -1,9 +1,10 @@
 """Kafka tells the worker that a job may be ready. Postgres decides who runs it.
 
 Offsets are stored only after the claim commits. From then on the database lease
-owns the job, so a long job never holds back its partition. If every slot is busy
-for longer than max.poll.interval.ms, Kafka hands the partitions to another worker
-and this one rejoins later. That is safe for the same reason.
+owns the job, so a long job never holds back its partition.
+
+Kafka can only move partitions between workers while their consumers are polled, so a
+full lane keeps polling with its partitions paused.
 """
 
 import asyncio
@@ -33,6 +34,7 @@ from .store import Claimed, JobStore
 log = logging.getLogger(__name__)
 KAFKA_LOG = logging.getLogger("librdkafka")
 RAW_LIMIT = 64 * 1024
+TICK = 0.1  # longest wait, in seconds, between polls
 
 
 def new_worker_id() -> str:
@@ -264,20 +266,28 @@ class Lane:
         self.consumer = create_consumer(worker.s, name)
         self.running: set[asyncio.Task] = set()
         self.pending: deque[Message] = deque()  # read from Kafka, not claimed yet
+        self.last_poll = time.monotonic()
 
     async def run(self, stop: asyncio.Event) -> None:
         self.consumer.subscribe([self.topic])
         try:
             while not stop.is_set():
                 if len(self.running) >= self.slots:
-                    await asyncio.wait(self.running, timeout=1, return_when=asyncio.FIRST_COMPLETED)
+                    await asyncio.wait(
+                        self.running, timeout=TICK, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    await self._stay_in_group()
                     continue
                 free = self.slots - len(self.running)
                 if len(self.pending) < free:
                     self.pending.extend(await asyncio.to_thread(self._fetch, free))
+                else:
+                    await self._stay_in_group()
                 if self.pending:
                     await self._claim_and_start(free)
         finally:
+            # Before waiting for running jobs: other workers can take the partitions at once.
+            await asyncio.to_thread(self.consumer.close)
             if self.running:
                 grace = self.worker.s.shutdown_grace_seconds
                 _, left = await asyncio.wait(self.running, timeout=grace)
@@ -286,12 +296,12 @@ class Lane:
                 for task in left:
                     task.cancel()
                 await asyncio.gather(*left, return_exceptions=True)
-            await asyncio.to_thread(self.consumer.close)
 
     def _fetch(self, limit: int) -> list[Message]:
         # consume(n, timeout) waits for all n messages, which would delay the first.
         # Wait for one with poll(), then take whatever else has already arrived.
-        first = self.consumer.poll(0.1)
+        self.last_poll = time.monotonic()
+        first = self.consumer.poll(TICK)
         if first is None:
             return []
         rest = self.consumer.consume(limit - 1, timeout=0) if limit > 1 else []
@@ -302,6 +312,21 @@ class Lane:
             elif msg.error().code() != KafkaError._PARTITION_EOF:
                 log.warning("consumer error", extra={"error": str(msg.error())})
         return good
+
+    async def _stay_in_group(self) -> None:
+        """Poll without taking more messages, so that rebalances are not held up."""
+        if time.monotonic() - self.last_poll >= TICK:
+            self.pending.extend(await asyncio.to_thread(self._poll_paused))
+
+    def _poll_paused(self) -> list[Message]:
+        self.last_poll = time.monotonic()
+        if paused := self.consumer.assignment():
+            self.consumer.pause(paused)
+        # May still return a message from a partition that was assigned during this call.
+        msg = self.consumer.poll(0)
+        if assigned := self.consumer.assignment():
+            self.consumer.resume(assigned)
+        return [msg] if msg is not None and msg.error() is None else []
 
     async def _claim_and_start(self, free: int) -> None:
         """Start the waiting jobs. On any failure the messages stay pending, so their

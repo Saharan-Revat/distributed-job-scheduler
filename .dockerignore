@@ -5,3 +5,4 @@
 !services
 !db
 **/__pycache__
+**/target

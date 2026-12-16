@@ -15,6 +15,9 @@ from djs_worker.handlers import Handlers, PermanentError, is_retryable
 from djs_worker.store import Claimed, Effect
 from pydantic import ValidationError
 
+from scripts.export_worker_sql import expected
+from tests.contracts import CONTRACTS
+
 
 def job(job_type, payload):
     return Claimed(id=uuid7(), attempt=1, job_type=job_type, payload=payload)
@@ -29,10 +32,17 @@ def test_uuid7_is_valid_and_time_ordered():
 
 
 def test_every_job_type_has_a_handler_and_topics():
-    assert set(JOB_TYPES) == set(Handlers(Settings()).by_type)
+    python_types = {t for t, runtime in JOB_TYPES.items() if runtime == "python"}
+    assert python_types == set(Handlers(Settings()).by_type)
+    assert json.loads((CONTRACTS / "job-types.json").read_text()) == JOB_TYPES
     for runtime in JOB_TYPES.values():
         for priority in ("high", "normal", "low"):
             assert submit_topic(runtime, priority) in all_topics()
+
+
+def test_java_worker_runs_the_same_sql():
+    for path, text in expected().items():
+        assert path.read_text() == text, "out of date; run `make worker-sql`"
 
 
 def test_request_hash_ignores_key_order_and_defaults():

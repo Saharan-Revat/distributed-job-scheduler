@@ -1,7 +1,8 @@
 """Kill real processes at each crash point in PLAN.md section 3.3, then check the job.
 
 Each test checks the same promise: an acknowledged job ends in the right state, and
-its effect is applied once.
+its effect is applied once. Every test that involves a worker runs once with the Python
+worker and once with the Java worker.
 """
 
 import asyncio
@@ -12,6 +13,8 @@ import socket
 import subprocess
 import sys
 import uuid
+from dataclasses import dataclass
+from pathlib import Path
 
 import httpx
 import pytest
@@ -23,7 +26,33 @@ from djs_worker.worker import Worker
 
 from tests.contracts import check_contract
 
-BODY = {"job_type": "bench.python", "payload": {"work_ms": 100}}
+JAVA = Path(__file__).parents[2] / "services/worker-java"
+JAVA_HOME = os.environ.get("JAVA_HOME")
+JAVA_BIN = f"{JAVA_HOME}/bin/java" if JAVA_HOME else "java"
+
+
+@dataclass(frozen=True)
+class Runtime:
+    name: str
+    worker: str  # what start() should run
+
+    def bench(self, **payload):
+        return {"job_type": f"bench.{self.name}", "payload": {"work_ms": 100} | payload}
+
+
+PYTHON = Runtime("python", "djs_worker")
+
+
+@pytest.fixture(params=[PYTHON, Runtime("java", "worker-java")], ids=lambda r: r.name)
+def rt(request):
+    if request.param.name == "java":
+        request.getfixturevalue("java_worker")
+    return request.param
+
+
+@pytest.fixture(scope="session")
+def java_worker():
+    subprocess.run(["./mvnw", "-q", "package", "-DskipTests"], cwd=JAVA, check=True)
 
 
 def free_port():
@@ -55,8 +84,11 @@ async def start(pool, database_url, redis_url, redis_client, kafka_bootstrap, tm
         e = env | {k: str(v) for k, v in extra.items()}
         if crash:
             e["DJS_CRASH_POINT"] = crash
+        command = [sys.executable, "-m", module]
+        if module == "worker-java":
+            command = [JAVA_BIN, "-Xmx192m", "-jar", str(JAVA / "target/worker-java.jar")]
         with path.open("w") as out:
-            p = subprocess.Popen([sys.executable, "-m", module], env=e, stdout=out, stderr=out)
+            p = subprocess.Popen(command, env=e, stdout=out, stderr=out)
         processes.append(p)
         return p
 
@@ -111,32 +143,32 @@ async def start_api(start, crash=None):
 @pytest.mark.parametrize(
     ("point", "saved"), [("api.before_commit", 0), ("api.after_commit", 1)], ids=["1", "2"]
 )
-async def test_1_2_api_dies_around_commit(start, pool, point, saved):
+async def test_1_2_api_dies_around_commit(start, rt, pool, point, saved):
     headers = {"Idempotency-Key": "k"}
     process, client = await start_api(start, crash=point)
     with pytest.raises(httpx.TransportError):
-        await client.post("/v1/jobs", json=BODY, headers=headers)
+        await client.post("/v1/jobs", json=rt.bench(), headers=headers)
     await died(process)
     assert await pool.fetchval("SELECT count(*) FROM jobs") == saved
 
     _, client = await start_api(start)
-    r = await client.post("/v1/jobs", json=BODY, headers=headers)
+    r = await client.post("/v1/jobs", json=rt.bench(), headers=headers)
     assert r.status_code == 202
     assert ("Idempotent-Replay" in r.headers) == bool(saved)
     start("djs_dispatcher")
-    start("djs_worker")
+    start(rt.worker)
     await job_is(pool, "SUCCEEDED")
     assert await pool.fetchval("SELECT count(*) FROM jobs") == 1
     assert await effects(pool) == 1
 
 
 @pytest.mark.parametrize("point", ["relay.before_publish", "relay.after_publish"], ids=["3", "4"])
-async def test_3_4_relay_dies_around_publish(start, pool, submit, point):
-    await submit(**BODY)
+async def test_3_4_relay_dies_around_publish(start, rt, pool, submit, point):
+    await submit(**rt.bench())
     await died(start("djs_dispatcher", crash=point))
     assert await pool.fetchval("SELECT count(*) FROM outbox") == 1
     start("djs_dispatcher")
-    start("djs_worker")
+    start(rt.worker)
     await job_is(pool, "SUCCEEDED")
     assert await attempts(pool) == ["SUCCEEDED"]
     assert await effects(pool) == 1
@@ -152,22 +184,22 @@ async def test_3_4_relay_dies_around_publish(start, pool, submit, point):
         pytest.param("worker.after_finish", ["SUCCEEDED"], id="9"),
     ],
 )
-async def test_worker_dies(start, pool, submit, point, expected):
+async def test_worker_dies(start, rt, pool, submit, point, expected):
     start("djs_dispatcher")
-    doomed = start("djs_worker", crash=point)
-    await submit(**BODY)
+    doomed = start(rt.worker, crash=point)
+    await submit(**rt.bench())
     await died(doomed)
-    start("djs_worker")
+    start(rt.worker)
     await job_is(pool, "SUCCEEDED")
     assert await attempts(pool) == expected
     assert await effects(pool) == 1
 
 
-async def test_8_worker_dies_while_finishing(start, pool, submit):
+async def test_8_worker_dies_while_finishing(start, rt, pool, submit):
     """The finish is one statement. It either fully happens or not at all."""
     start("djs_dispatcher")
-    doomed = start("djs_worker")
-    job_id = await submit(**BODY)
+    doomed = start(rt.worker)
+    job_id = await submit(**rt.bench())
     await until(pool, "SELECT status FROM jobs", "RUNNING")
     async with pool.acquire() as conn, conn.transaction():
         await conn.execute("SELECT 1 FROM jobs WHERE id = $1 FOR UPDATE", job_id)
@@ -180,35 +212,38 @@ async def test_8_worker_dies_while_finishing(start, pool, submit):
         )
         doomed.kill()
         await died(doomed)
-    start("djs_worker")
+    start(rt.worker)
     await job_is(pool, "SUCCEEDED")
     assert await attempts(pool) in (["SUCCEEDED"], ["ABANDONED", "SUCCEEDED"])
     assert await effects(pool) == 1
 
 
 async def test_10_worker_dies_after_an_outside_call(start, pool, submit):
-    """The call is made twice with one key, so the other side applies it once."""
+    """The call is made twice with one key, so the other side applies it once.
+
+    Only Python has a job type that makes outside calls.
+    """
     port = free_port()
     url = f"http://127.0.0.1:{port}"
     start("djs_stub", PORT=port)
     start("djs_dispatcher")
-    doomed = start("djs_worker", crash="worker.after_handler", DJS_DOWNSTREAM_URL=url)
+    doomed = start(PYTHON.worker, crash="worker.after_handler", DJS_DOWNSTREAM_URL=url)
     job_id = await submit(job_type="http.call", payload={})
     await died(doomed)
-    start("djs_worker", DJS_DOWNSTREAM_URL=url)
+    start(PYTHON.worker, DJS_DOWNSTREAM_URL=url)
     await job_is(pool, "SUCCEEDED")
     async with httpx.AsyncClient() as client:
         stats = (await client.get(f"{url}/stats")).json()
     assert stats == {"requests": 2, "applied": 1, "by_key": {str(job_id): 2}}
 
 
-async def test_11_frozen_worker_wakes_up_too_late(start, pool, submit):
+async def test_11_frozen_worker_wakes_up_too_late(start, rt, pool, submit):
     start("djs_dispatcher")
-    frozen = start("djs_worker")
-    await submit(job_type="bench.python", payload={"work_ms": 1500})
+    frozen = start(rt.worker)
+    await submit(**rt.bench(work_ms=1500))
     await until(pool, "SELECT status FROM jobs", "RUNNING")
     frozen.send_signal(signal.SIGSTOP)
-    start("djs_worker")
+    start(rt.worker)
     await job_is(pool, "SUCCEEDED")
     frozen.send_signal(signal.SIGCONT)
     await asyncio.sleep(2.5)  # time for the old attempt to try to finish
@@ -218,7 +253,10 @@ async def test_11_frozen_worker_wakes_up_too_late(start, pool, submit):
 
 
 async def test_12_connection_lost_during_the_finish_commit(pool, submit, settings, redis_client):
-    """The commit worked, but the worker only sees an error and writes again."""
+    """The commit worked, but the worker only sees an error and writes again.
+
+    The Java version of this test is in services/worker-java (WorkerTest).
+    """
 
     class LosesReply(JobStore):
         calls = 0
@@ -231,28 +269,28 @@ async def test_12_connection_lost_during_the_finish_commit(pool, submit, setting
             return done
 
     store = LosesReply(pool, "w1", settings)
-    [job] = await store.claim([await submit(**BODY)])
+    [job] = await store.claim([await submit(**PYTHON.bench())])
     await Worker(store, redis_client, settings).run_job(job)
     assert store.calls == 2
     assert await attempts(pool) == ["SUCCEEDED"]
     assert await effects(pool) == 1
 
 
-async def test_13_worker_dies_while_recording_a_failure(start, pool, submit):
+async def test_13_worker_dies_while_recording_a_failure(start, rt, pool, submit):
     start("djs_dispatcher")
-    doomed = start("djs_worker", crash="worker.before_fail")
-    await submit(job_type="bench.python", payload={"work_ms": 1, "fail_attempts": 1})
+    doomed = start(rt.worker, crash="worker.before_fail")
+    await submit(**rt.bench(work_ms=1, fail_attempts=1))
     await died(doomed)
-    start("djs_worker")
+    start(rt.worker)
     await job_is(pool, "SUCCEEDED")
     assert await attempts(pool) == ["ABANDONED", "SUCCEEDED"]
 
 
 @pytest.mark.parametrize("point", ["reaper.before_commit", "promoter.before_commit"])
-async def test_14_dispatcher_dies_mid_transaction(start, pool, submit, redis_client, point):
+async def test_14_dispatcher_dies_mid_transaction(start, rt, pool, submit, redis_client, point):
     feeder = start("djs_dispatcher", DJS_REAPER_INTERVAL_SECONDS=3600)
-    doomed_worker = start("djs_worker", crash="worker.in_handler")
-    await submit(**BODY)
+    doomed_worker = start(rt.worker, crash="worker.in_handler")
+    await submit(**rt.bench())
     await died(doomed_worker)
     feeder.kill()
     feeder.wait()
@@ -262,17 +300,17 @@ async def test_14_dispatcher_dies_mid_transaction(start, pool, submit, redis_cli
     rolled_back_to = "RUNNING" if point.startswith("reaper") else "RETRY_WAIT"
     assert await pool.fetchval("SELECT status FROM jobs") == rolled_back_to
     start("djs_dispatcher")
-    start("djs_worker")
+    start(rt.worker)
     await job_is(pool, "SUCCEEDED")
     assert await attempts(pool) == ["ABANDONED", "SUCCEEDED"]
     assert await effects(pool) == 1
 
 
-async def test_15_job_that_kills_every_worker_ends_dead(start, pool, submit, kafka_bootstrap):
+async def test_15_job_that_kills_every_worker_ends_dead(start, rt, pool, submit, kafka_bootstrap):
     start("djs_dispatcher")
-    job_id = await submit(**BODY, max_attempts=2)
+    job_id = await submit(**rt.bench(), max_attempts=2)
     for _ in range(2):
-        await died(start("djs_worker", crash="worker.in_handler"), seconds=40)
+        await died(start(rt.worker, crash="worker.in_handler"), seconds=40)
     await job_is(pool, "DEAD")
     assert await attempts(pool) == ["ABANDONED", "ABANDONED"]
     assert await effects(pool) == 0
@@ -284,16 +322,17 @@ async def test_15_job_that_kills_every_worker_ends_dead(start, pool, submit, kaf
 
 
 async def test_16_unreadable_message_goes_to_the_dead_letter_topic(
-    start, pool, submit, kafka_bootstrap
+    start, rt, pool, submit, kafka_bootstrap
 ):
+    topic = f"jobs.{rt.name}.normal"
     junk = f"not json {uuid.uuid4()}"
     producer = Producer({"bootstrap.servers": kafka_bootstrap})
     for partition in range(6):
-        producer.produce("jobs.python.normal", value=junk.encode(), partition=partition)
+        producer.produce(topic, value=junk.encode(), partition=partition)
     assert producer.flush(10) == 0
     start("djs_dispatcher")
-    start("djs_worker")
-    await submit(**BODY)
+    start(rt.worker)
+    await submit(**rt.bench())
     await job_is(pool, "SUCCEEDED")  # the lane is not blocked
     import base64
 
@@ -301,61 +340,146 @@ async def test_16_unreadable_message_goes_to_the_dead_letter_topic(
     letter = await asyncio.to_thread(
         find_dead_letter, kafka_bootstrap, lambda m: m.get("raw_base64") == raw
     )
-    assert letter["kind"] == "UNREADABLE" and letter["source"]["topic"] == "jobs.python.normal"
+    assert letter["kind"] == "UNREADABLE" and letter["source"]["topic"] == topic
     check_contract("dead-letter.v1", letter)
 
 
-async def test_17_message_lost_by_kafka_is_sent_again(start, pool, submit):
-    await submit(**BODY)
+async def test_17_message_lost_by_kafka_is_sent_again(start, rt, pool, submit):
+    await submit(**rt.bench())
     await pool.execute("DELETE FROM outbox")
     await pool.execute("UPDATE jobs SET updated_at = now() - interval '1 hour'")
     start("djs_dispatcher")
-    start("djs_worker")
+    start(rt.worker)
     await job_is(pool, "SUCCEEDED")
 
 
-async def test_19_recovery_works_without_redis(start, pool, submit):
+async def test_19_recovery_works_without_redis(start, rt, pool, submit):
     nowhere = {"DJS_REDIS_URL": "redis://127.0.0.1:1/0", "DJS_LEASE_SECONDS": 2}
     start("djs_dispatcher", **nowhere)
-    doomed = start("djs_worker", crash="worker.in_handler", **nowhere)
-    await submit(**BODY)
+    doomed = start(rt.worker, crash="worker.in_handler", **nowhere)
+    await submit(**rt.bench())
     await died(doomed)
-    start("djs_worker", **nowhere)
+    start(rt.worker, **nowhere)
     await job_is(pool, "SUCCEEDED")
     assert await attempts(pool) == ["ABANDONED", "SUCCEEDED"]
 
 
-async def test_cancel_stops_a_running_job(start, pool, submit):
+async def test_cancel_stops_a_running_job(start, rt, pool, submit):
     start("djs_dispatcher")
-    start("djs_worker")
-    await submit(job_type="bench.python", payload={"work_ms": 60_000})
+    start(rt.worker)
+    await submit(**rt.bench(work_ms=60_000))
     await until(pool, "SELECT status FROM jobs", "RUNNING")
     await pool.execute("UPDATE jobs SET cancel_requested = true")
     await job_is(pool, "CANCELLED", seconds=5)
     assert await attempts(pool) == ["CANCELLED"] and await effects(pool) == 0
 
 
-async def test_long_job_outlives_its_first_lease(start, pool, submit):
+async def test_long_job_outlives_its_first_lease(start, rt, pool, submit):
     start("djs_dispatcher", DJS_LEASE_SECONDS=1)
-    start("djs_worker", DJS_LEASE_SECONDS=1)
-    await submit(job_type="bench.python", payload={"work_ms": 4000})
+    start(rt.worker, DJS_LEASE_SECONDS=1)
+    await submit(**rt.bench(work_ms=4000))
     await job_is(pool, "SUCCEEDED")
     assert await attempts(pool) == ["SUCCEEDED"]
 
 
-async def test_low_priority_backlog_does_not_block_high(start, pool, submit):
+async def test_low_priority_backlog_does_not_block_high(start, rt, pool, submit):
     start("djs_dispatcher")
-    start("djs_worker")
+    start(rt.worker)
     for i in range(30):
-        await submit(
-            key=f"low{i}", job_type="bench.python", payload={"work_ms": 3000}, priority="low"
-        )
+        await submit(key=f"low{i}", **rt.bench(work_ms=3000), priority="low")
     await until(pool, "SELECT count(*) FROM jobs WHERE status = 'RUNNING'", 4)
-    high = await submit(key="high", **BODY, priority="high")
+    high = await submit(key="high", **rt.bench(), priority="high")
     await until(pool, "SELECT status FROM jobs WHERE id = $1", "SUCCEEDED", high, seconds=3)
     assert await pool.fetchval(
         "SELECT count(*) > 20 FROM jobs WHERE priority = 'low' AND status = 'QUEUED'"
     )
+
+
+async def test_bad_payload_ends_dead_without_retries(start, rt, pool, submit):
+    start("djs_dispatcher")
+    start(rt.worker)
+    await submit(**rt.bench(work_ms=-1))
+    await job_is(pool, "DEAD")
+    assert await attempts(pool) == ["FAILED"]
+
+
+async def test_failed_jobs_are_retried(start, rt, pool, submit):
+    start("djs_dispatcher")
+    start(rt.worker)
+    await submit(**rt.bench(work_ms=1, fail_attempts=2))
+    await job_is(pool, "SUCCEEDED")
+    assert await attempts(pool) == ["FAILED", "FAILED", "SUCCEEDED"]
+
+
+async def test_full_worker_shares_its_partitions(start, rt, pool, submit):
+    """A worker whose slots are all busy must still hand partitions to a new worker."""
+    start("djs_dispatcher")
+    start(rt.worker)
+    for i in range(16):
+        await submit(key=f"long{i}", **rt.bench(work_ms=60_000), priority="high")
+    await until(pool, "SELECT count(*) FROM jobs WHERE status = 'RUNNING'", 16)
+    start(rt.worker)
+    for i in range(30):  # enough to reach all six partitions
+        await submit(key=f"short{i}", **rt.bench(work_ms=1), priority="high")
+    # The first worker keeps half of the partitions, and those jobs wait for it.
+    await until(pool, "SELECT count(*) >= 5 FROM jobs WHERE status = 'SUCCEEDED'", True, seconds=20)
+
+
+async def test_stopping_worker_finishes_its_jobs(start, rt, pool, submit):
+    start("djs_dispatcher")
+    worker = start(rt.worker, DJS_SHUTDOWN_GRACE_SECONDS=10)
+    await submit(**rt.bench(work_ms=2000))
+    await until(pool, "SELECT status FROM jobs", "RUNNING")
+    worker.terminate()
+    assert await asyncio.to_thread(worker.wait, 15) in (0, 128 + signal.SIGTERM)
+    assert await attempts(pool) == ["SUCCEEDED"]
+
+
+async def test_job_outlasting_a_stopping_worker_is_run_again(start, rt, pool, submit):
+    start("djs_dispatcher")
+    worker = start(rt.worker)  # one second of grace
+    await submit(**rt.bench(work_ms=4000))
+    await until(pool, "SELECT status FROM jobs", "RUNNING")
+    worker.terminate()
+    await asyncio.to_thread(worker.wait, 15)
+    start(rt.worker)
+    await job_is(pool, "SUCCEEDED")
+    assert await attempts(pool) == ["ABANDONED", "SUCCEEDED"]
+    assert await effects(pool) == 1
+
+
+async def test_worker_survives_lost_database_connections(start, rt, pool, submit, database_url):
+    start("djs_dispatcher")
+    worker = start(rt.worker)
+    for i in range(60):
+        await submit(key=f"k{i}", **rt.bench(work_ms=200))
+    for _ in range(15):
+        # Connections that claimed or finished jobs, which are mostly the worker's.
+        await pool.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE $1"
+            " AND pid <> pg_backend_pid()",
+            "%job_attempts%",
+        )
+        await asyncio.sleep(0.2)
+    await until(pool, "SELECT count(*) FROM jobs WHERE status = 'SUCCEEDED'", 60)
+    assert worker.poll() is None
+    assert await effects(pool) == 60
+
+
+async def test_runtimes_fail_separately(start, java_worker, pool, submit):
+    """With every Java worker dead, Python jobs finish, and the other way round."""
+    start("djs_dispatcher")
+    workers = {"python": start("djs_worker"), "java": start("worker-java")}
+    status = "SELECT status FROM jobs WHERE id = $1"
+    for dead, alive in (("java", "python"), ("python", "java")):
+        workers[dead].kill()
+        await died(workers[dead])
+        waiting = await submit(key=f"{dead}-1", **Runtime(dead, "").bench())
+        done = await submit(key=f"{alive}-2", **Runtime(alive, "").bench())
+        await until(pool, status, "SUCCEEDED", done)
+        assert await pool.fetchval(status, waiting) == "QUEUED"
+        workers[dead] = start({"python": "djs_worker", "java": "worker-java"}[dead])
+        await until(pool, status, "SUCCEEDED", waiting)
 
 
 def find_dead_letter(bootstrap, matches):

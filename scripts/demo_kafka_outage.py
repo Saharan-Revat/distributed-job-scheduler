@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.12"
 # ///
-"""Phase 1 demo: Kafka is down, 100 jobs are accepted, and all 100 finish once it returns."""
+"""Phase 1 demo: 100 Python and Java jobs are accepted while Kafka is down, then all finish."""
 
 import json
 import subprocess
@@ -25,7 +25,11 @@ def sql(query):
 
 
 def submit(run, i):
-    body = {"job_type": "ledger.credit", "payload": {"account": f"demo-{run}", "amount": i + 1}}
+    body = (
+        {"job_type": "ledger.credit", "payload": {"account": f"demo-{run}", "amount": i + 1}}
+        if i % 2
+        else {"job_type": "invoice.settle", "payload": {"invoice": f"{run}-{i}", "amount": i + 1}}
+    )
     request = urllib.request.Request(
         f"{API}/v1/jobs",
         data=json.dumps(body).encode(),

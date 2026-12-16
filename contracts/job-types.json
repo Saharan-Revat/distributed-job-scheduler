@@ -1,0 +1,7 @@
+{
+  "ledger.credit": "python",
+  "bench.python": "python",
+  "http.call": "python",
+  "invoice.settle": "java",
+  "bench.java": "java"
+}

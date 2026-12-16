@@ -18,12 +18,13 @@ class Runtime(StrEnum):
     java = "java"
 
 
-# Java job types are added with the Java worker in phase 3. Accepting them earlier
-# would acknowledge jobs that nothing can run.
+# The same list is in contracts/job-types.json, which the Java worker's tests also read.
 JOB_TYPES: dict[str, Runtime] = {
     "ledger.credit": Runtime.python,
     "bench.python": Runtime.python,
     "http.call": Runtime.python,
+    "invoice.settle": Runtime.java,
+    "bench.java": Runtime.java,
 }
 
 PARTITIONS = 6
