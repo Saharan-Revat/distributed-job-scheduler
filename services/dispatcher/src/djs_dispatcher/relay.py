@@ -14,19 +14,38 @@ from confluent_kafka import Producer
 from djs_common.config import Settings
 from djs_common.crash import crash_point
 from djs_common.db import TRANSIENT_ERRORS
+from djs_common.telemetry import extract, inject, meter, nanos, tracer
+from opentelemetry.trace import Span, SpanKind, StatusCode, set_span_in_context
 
 log = logging.getLogger(__name__)
+published = meter.create_counter("djs.outbox.published", description="Messages Kafka accepted")
 
 # SKIP LOCKED lets several relays share the table without sending each other's rows.
 TAKE = """
 DELETE FROM outbox WHERE id = ANY(ARRAY(
   SELECT id FROM outbox ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED))
-RETURNING id, topic, message_key, body, headers
+RETURNING id, job_id, topic, message_key, body, headers, created_at
 """
 
 
 class PublishError(Exception):
     pass
+
+
+def publish_span(row: asyncpg.Record) -> Span:
+    """Starts when the row was written, so its length includes the wait in the outbox."""
+    return tracer.start_span(
+        "job.publish",
+        extract(row["headers"]),
+        kind=SpanKind.PRODUCER,
+        start_time=nanos(row["created_at"]),
+        attributes={
+            "djs.job.id": str(row["job_id"]),
+            "djs.reason": row["body"].get("reason") or row["body"].get("kind", ""),
+            "messaging.system": "kafka",
+            "messaging.destination.name": row["topic"],
+        },
+    )
 
 
 class KafkaPublisher:
@@ -51,25 +70,42 @@ class KafkaPublisher:
 
     def publish(self, rows: list[asyncpg.Record]) -> None:
         """Blocking. Returns only when every row is acknowledged; otherwise raises."""
-        acked, errors = 0, []
+        waiting: dict[int, Span] = {}
+        errors = []
 
-        def on_delivery(err, _msg):
-            nonlocal acked
+        def on_delivery(row_id, topic, err):
+            if (span := waiting.pop(row_id, None)) is None:
+                return  # given up already
             if err is None:
-                acked += 1
+                published.add(1, {"topic": topic})
             else:
                 errors.append(err)
+                span.set_status(StatusCode.ERROR, str(err))
+            span.end()
 
-        for row in rows:
-            self.producer.produce(
-                row["topic"],
-                key=row["message_key"],
-                value=json.dumps(row["body"]).encode(),
-                headers=list(row["headers"].items()),
-                on_delivery=on_delivery,
-            )
-        self.producer.flush(self.flush_seconds)
-        if acked != len(rows):
+        try:
+            for row in rows:
+                span = waiting[row["id"]] = publish_span(row)
+                # The worker continues the trace from this span.
+                headers = row["headers"] | inject(set_span_in_context(span))
+                self.producer.produce(
+                    row["topic"],
+                    key=row["message_key"],
+                    value=json.dumps(row["body"]).encode(),
+                    headers=list(headers.items()),
+                    on_delivery=lambda err, msg, row_id=row["id"]: on_delivery(
+                        row_id, msg.topic(), err
+                    ),
+                )
+            self.producer.flush(self.flush_seconds)
+        finally:
+            lost = len(waiting)
+            while waiting:
+                _, span = waiting.popitem()
+                span.set_status(StatusCode.ERROR, "not acknowledged in time")
+                span.end()
+        if lost or errors:
+            acked = len(rows) - lost - len(errors)
             raise PublishError(f"{acked}/{len(rows)} acknowledged; first error: {errors[:1]}")
 
 

@@ -1,5 +1,10 @@
 name: djs
 
+# The collector only reads containers with this tag. Docker rotates and limits the files.
+x-logging: &logging
+  driver: json-file
+  options: { tag: "{{.Name}}", max-size: 20m, max-file: "3" }
+
 x-python: &python
   image: djs-python:${VERSION:-dev}
   build:
@@ -11,13 +16,21 @@ x-python: &python
     DJS_KAFKA_BOOTSTRAP: kafka:9092
     DJS_REDIS_URL: redis://redis:6379/0
     DJS_DOWNSTREAM_URL: http://stub-downstream:8090
+    OTEL_EXPORTER_OTLP_ENDPOINT: http://observability:4318
+    OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=local
+    DJS_LOG_LEVEL: "${LOG_LEVEL:-INFO}"
+    # Share of jobs traced. Lower it for high-rate tests.
+    OTEL_TRACES_SAMPLER: parentbased_traceidratio
+    OTEL_TRACES_SAMPLER_ARG: "${TRACE_RATIO:-1}"
   restart: unless-stopped
+  logging: *logging
   depends_on:
     setup: { condition: service_completed_successfully }
 
 services:
   postgres:
     image: postgres:17
+    logging: *logging
     # Keep synchronous_commit on: an acknowledged job must survive a crash.
     command: postgres -c shared_buffers=512MB -c max_wal_size=4GB -c synchronous_commit=on
     environment: { POSTGRES_USER: djs, POSTGRES_PASSWORD: djs, POSTGRES_DB: djs }
@@ -32,6 +45,7 @@ services:
 
   kafka:
     image: apache/kafka:4.1.0
+    logging: *logging
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -59,6 +73,7 @@ services:
   # Nothing is saved to disk: losing Redis only makes recovery slower.
   redis:
     image: redis:8-alpine
+    logging: *logging
     command: redis-server --save "" --appendonly no --maxmemory 128mb --maxmemory-policy volatile-ttl
     mem_limit: 192m
     restart: unless-stopped
@@ -103,6 +118,7 @@ services:
       dockerfile: Dockerfile.java
       args: { VERSION: "${VERSION:-dev}" }
     environment: *env
+    logging: *logging
     scale: 2
     mem_limit: 384m
     stop_grace_period: 35s
@@ -114,6 +130,27 @@ services:
     <<: *python
     command: python -m djs_stub
 
+  # Grafana, Tempo, Loki, Prometheus and the OpenTelemetry collector in one container.
+  # No service waits for it, and jobs run the same without it.
+  observability:
+    image: grafana/otel-lgtm:0.43.0
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      OTELCOL_EXTRA_ARGS: --config=file:/etc/djs/collector-logs.yaml
+    volumes:
+      - observability-data:/data
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+      - ./deploy/observability/collector-logs.yaml:/etc/djs/collector-logs.yaml:ro
+      - ./deploy/observability/dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/djs.yaml:ro
+      - ./deploy/observability/dashboards:/otel-lgtm/djs-dashboards:ro
+    mem_limit: 2g
+    restart: unless-stopped
+    healthcheck:
+      test: /otel-lgtm/docker/healthcheck.sh
+      interval: 3s
+      retries: 60
+
 volumes:
+  observability-data:
   pg-data:
   kafka-data:

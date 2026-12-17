@@ -9,6 +9,7 @@ from djs_common.crash import crash_point
 from djs_common.ids import uuid7
 from djs_common.jobs import JOB_TYPES, JobMessage, submit_topic
 from djs_common.sql import OUTBOX, enqueue_values
+from djs_common.telemetry import inject
 
 from .schemas import JobRequest
 
@@ -16,8 +17,8 @@ from .schemas import JobRequest
 SUBMIT = """
 WITH j AS (
   INSERT INTO jobs (id, client_id, idempotency_key, request_hash, job_type, runtime,
-                    priority, payload, max_attempts, status, received_at)
-  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'QUEUED', $10)
+                    priority, payload, max_attempts, status, received_at, trace_context)
+  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'QUEUED', $10, $14)
   ON CONFLICT (client_id, idempotency_key) DO NOTHING
   RETURNING id)
 INSERT INTO outbox (job_id, topic, message_key, body, headers)
@@ -33,7 +34,7 @@ UPDATE jobs SET
   finished_at = CASE WHEN status = 'RUNNING' THEN NULL ELSE now() END,
   next_run_at = NULL, cancel_requested = true, updated_at = now()
 WHERE id = $1 AND client_id = $2 AND status || '' IN ('QUEUED', 'RETRY_WAIT', 'RUNNING')
-RETURNING status
+RETURNING status, trace_context
 """
 
 # Attempt numbers keep rising, so old workers stay fenced out and history is kept.
@@ -45,7 +46,7 @@ WITH d AS (
   RETURNING *)
 {OUTBOX}
 SELECT {enqueue_values("d", "'REQUEUE'")} FROM d
-RETURNING job_id
+RETURNING headers
 """
 REQUEUE_ATTEMPTS = 5
 
@@ -93,6 +94,7 @@ async def submit(
         reason="SUBMIT",
         enqueued_at=datetime.now(UTC),
     )
+    trace_context = inject()  # the caller's span, which every later span hangs from
     crash_point("api.before_commit")
     created = await pool.fetchval(
         SUBMIT,
@@ -108,7 +110,8 @@ async def submit(
         received_at,
         submit_topic(runtime, req.priority),
         message.model_dump(mode="json"),
-        {"schema-version": "1"},
+        {"schema-version": "1"} | trace_context,
+        trace_context or None,
     )
     crash_point("api.after_commit")
     await cache.put(client_id, key, str(job_id))
@@ -135,7 +138,8 @@ async def _find(
 async def get(pool: asyncpg.Pool, client_id: str, job_id: UUID) -> dict | None:
     job = await pool.fetchrow(
         """SELECT id, job_type, runtime, priority, status, attempt, max_attempts, cancel_requested,
-                  last_error_class, last_error, created_at, updated_at, finished_at
+                  last_error_class, last_error, created_at, updated_at, finished_at,
+                  split_part(trace_context->>'traceparent', '-', 2) AS trace_id
            FROM jobs WHERE id = $1 AND client_id = $2""",
         job_id,
         client_id,
@@ -151,13 +155,14 @@ async def get(pool: asyncpg.Pool, client_id: str, job_id: UUID) -> dict | None:
     return {**job, "attempts": [dict(a) for a in attempts]}
 
 
-async def cancel(pool: asyncpg.Pool, client_id: str, job_id: UUID) -> str | None:
-    """Return the new status, or None if the job is missing or already finished."""
-    return await pool.fetchval(CANCEL, job_id, client_id)
+async def cancel(pool: asyncpg.Pool, client_id: str, job_id: UUID) -> asyncpg.Record | None:
+    """Return the new status and the trace context, or None if the job is missing or finished."""
+    return await pool.fetchrow(CANCEL, job_id, client_id)
 
 
-async def requeue(pool: asyncpg.Pool, client_id: str, job_id: UUID) -> bool:
-    return bool(await pool.fetchval(REQUEUE, job_id, client_id, REQUEUE_ATTEMPTS))
+async def requeue(pool: asyncpg.Pool, client_id: str, job_id: UUID) -> dict | None:
+    """Return the headers of the new message, or None if the job is not dead."""
+    return await pool.fetchval(REQUEUE, job_id, client_id, REQUEUE_ATTEMPTS)
 
 
 async def status_of(pool: asyncpg.Pool, client_id: str, job_id: UUID) -> str | None:

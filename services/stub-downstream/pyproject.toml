@@ -2,7 +2,7 @@
 name = "djs-stub"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["fastapi", "uvicorn[standard]"]
+dependencies = ["djs-common", "fastapi", "uvicorn[standard]"]
 
 [build-system]
 requires = ["hatchling"]
@@ -10,3 +10,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/djs_stub"]
+
+[tool.uv.sources]
+djs-common = { workspace = true }

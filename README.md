@@ -3,8 +3,9 @@
 Jobs submitted through a REST API run on Python and Java workers that can crash
 at any time. Delivery is at least once, with idempotent effects.
 
-**Status:** phase 3. Python and Java jobs survive killed workers, with retries, dead letters,
-cancellation and priority lanes. Tracing and Kubernetes are not built yet.
+**Status:** phase 4. Python and Java jobs survive killed workers, with retries, dead letters,
+cancellation and priority lanes. Each job is one trace across every service and attempt.
+Kubernetes is not built yet.
 See [PLAN.md](PLAN.md).
 
 ## Setup (macOS, Apple silicon)
@@ -21,6 +22,7 @@ The project uses its own Colima VM (`djs`) and does not touch your default one.
     make demo    # stop Kafka, submit 100 jobs, start Kafka, check that all 100 finish
     make crash-demo      # kill -9 a Python and a Java worker mid-job and check every job
     make runtimes-demo   # kill every worker of one language; the other is unaffected
+    make trace-demo      # kill a job's worker, then read both attempts from one trace
     make test         # unit and integration tests
     make test-crash   # kill real processes at each crash point (about 6 minutes)
     make down    # stop and keep the data
@@ -33,6 +35,17 @@ Submit a job:
 
 Job types are listed in `contracts/job-types.json`. `invoice.settle` is the Java
 counterpart of `ledger.credit` and takes `invoice` and `amount`.
+
+## See what happened
+
+Grafana is on http://127.0.0.1:3000 and needs no sign-in. It listens on this machine only.
+
+- **Job system overview**: rates, pickup time, backlog, lost attempts and errors.
+- **One job**: paste a job ID to get its trace and its logs from every service.
+
+`GET /v1/jobs/{id}` returns the job's `trace_id`. Logs are JSON and carry `trace_id` and
+`job_id`. `TRACE_RATIO=0.05 make up` traces 5% of jobs; the rest still have a `trace_id`,
+which then only finds logs. Jobs run the same when Grafana is stopped.
 
 ## Results
 

@@ -1,13 +1,17 @@
 """SQL pieces used by more than one service. Each expects a jobs row named in `t`."""
 
 
+def _headers(t: str) -> str:
+    return f"""coalesce({t}.trace_context, '{{}}') || '{{"schema-version": "1"}}'"""
+
+
 def enqueue_values(t: str, reason: str) -> str:
     """Columns for an outbox row that sends a job to its retry lane."""
     return f"""{t}.id, 'jobs.' || {t}.runtime || '.retry', {t}.id::text,
        jsonb_build_object('schema_version', 1, 'message_id', gen_random_uuid(),
          'job_id', {t}.id, 'job_type', {t}.job_type, 'runtime', {t}.runtime,
          'priority', {t}.priority, 'reason', {reason}, 'enqueued_at', clock_timestamp()),
-       '{{"schema-version": "1"}}'::jsonb"""
+       {_headers(t)}"""
 
 
 def dead_letter_values(t: str) -> str:
@@ -18,7 +22,7 @@ def dead_letter_values(t: str) -> str:
          'runtime', {t}.runtime, 'priority', {t}.priority, 'attempt', {t}.attempt,
          'error_class', {t}.last_error_class, 'error', {t}.last_error,
          'failed_at', clock_timestamp()),
-       '{{"schema-version": "1"}}'::jsonb"""
+       {_headers(t)}"""
 
 
 OUTBOX = "INSERT INTO outbox (job_id, topic, message_key, body, headers)"

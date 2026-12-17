@@ -1,0 +1,62 @@
+# Added to the collector config inside the otel-lgtm image: read container output.
+# Logs come from Docker's files, not from the services, so a killed process loses none.
+extensions:
+  file_storage:
+    directory: /data/otelcol
+    create_directory: true
+
+receivers:
+  file_log/containers:
+    include: [/var/lib/docker/containers/*/*-json.log]
+    start_at: beginning
+    include_file_name: false
+    storage: file_storage # remembers positions, so a restart does not read lines twice
+    operators:
+      - type: json_parser
+      # compose.yaml tags this project's containers. Skip every other container.
+      - type: filter
+        expr: 'not (attributes.attrs?.tag != nil and attributes.attrs.tag startsWith "djs-")'
+      - type: regex_parser
+        parse_from: attributes.attrs.tag
+        regex: '^(?P<container>djs-(?P<service>.+)-\d+)$'
+        timestamp:
+          parse_from: attributes.time
+          layout_type: gotime
+          layout: '2006-01-02T15:04:05.999999999Z07:00'
+      - type: move
+        from: attributes.service
+        to: resource["service.name"]
+      - type: move
+        from: attributes.container
+        to: resource["container.name"]
+      - type: move
+        from: attributes.log
+        to: body
+      # Our own services write JSON. Copy the fields worth searching by.
+      - type: json_parser
+        if: 'body startsWith "{\"ts\""'
+        parse_from: body
+        parse_to: attributes.app
+        severity:
+          parse_from: attributes.app.level
+        trace:
+          trace_id: { parse_from: attributes.app.trace_id }
+          span_id: { parse_from: attributes.app.span_id }
+      - type: move
+        if: 'attributes.app?.version != nil'
+        from: attributes.app.version
+        to: resource["service.version"]
+      - { type: move, if: 'attributes.app?.job_id != nil', from: attributes.app.job_id, to: attributes.job_id }
+      - { type: move, if: 'attributes.app?.attempt != nil', from: attributes.app.attempt, to: attributes.attempt }
+      - { type: move, if: 'attributes.app?.worker_id != nil', from: attributes.app.worker_id, to: attributes.worker_id }
+      - { type: move, if: 'attributes.app?.new_status != nil', from: attributes.app.new_status, to: attributes.new_status }
+      - { type: remove, if: 'attributes.app != nil', field: attributes.app }
+      - { type: remove, field: attributes.attrs }
+      - { type: remove, field: attributes.stream }
+      - { type: remove, field: attributes.time }
+
+service:
+  extensions: [health_check, file_storage]
+  pipelines:
+    logs:
+      receivers: [otlp, file_log/containers]

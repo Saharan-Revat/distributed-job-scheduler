@@ -3,11 +3,14 @@ package djs.worker;
 import com.zaxxer.hikari.HikariDataSource;
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
+import org.slf4j.bridge.SLF4JBridgeHandler;
 
 final class Main {
   private Main() {}
 
   public static void main(String[] args) throws InterruptedException {
+    SLF4JBridgeHandler.removeHandlersForRootLogger();
+    SLF4JBridgeHandler.install();
     Settings s = Settings.from(System.getenv());
     CountDownLatch stop = new CountDownLatch(1);
     Thread main = Thread.currentThread();
@@ -25,10 +28,12 @@ final class Main {
                 }));
 
     String workerId = Ids.workerId();
-    try (HikariDataSource pool = Database.createPool(s.databaseUrl(), s.dbPoolSize());
+    // Closed last, so that it can send what the others recorded.
+    try (Telemetry telemetry = Telemetry.start(s, workerId);
+        HikariDataSource pool = Database.createPool(s.databaseUrl(), s.dbPoolSize());
         RedisHeartbeat heartbeat = new RedisHeartbeat(s, workerId);
         DeadLetters deadLetters = new DeadLetters(Kafka.producer(s))) {
-      new Worker(new JobStore(pool, workerId, s), deadLetters, heartbeat, s).run(stop);
+      new Worker(new JobStore(pool, workerId, s), deadLetters, heartbeat, telemetry, s).run(stop);
     }
   }
 }

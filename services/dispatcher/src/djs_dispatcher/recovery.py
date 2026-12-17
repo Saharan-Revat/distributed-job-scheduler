@@ -15,10 +15,17 @@ from djs_common.config import Settings
 from djs_common.crash import crash_point
 from djs_common.db import TRANSIENT_ERRORS
 from djs_common.sql import OUTBOX, dead_letter_values, end_attempt, enqueue_values
+from djs_common.telemetry import extract, meter, nanos, tracer
+from opentelemetry.trace import StatusCode, use_span
 from redis.asyncio import Redis
+
+from . import backlog
 
 log = logging.getLogger(__name__)
 BATCH = 500
+recovered = meter.create_counter(
+    "djs.jobs.recovered", description="Attempts taken from a lost worker"
+)
 
 REASON = "CASE WHEN d.last_error_class = 'WorkerLost' THEN 'RECOVERY' ELSE 'RETRY' END"
 PROMOTE = f"""
@@ -37,7 +44,9 @@ RETURNING job_id
 # $1 lists workers whose heartbeat is gone. An expired lease needs no such evidence.
 REAP = f"""
 WITH lost AS (
-  SELECT id, lease_owner AS worker FROM jobs
+  SELECT id, lease_owner AS worker,
+         CASE WHEN lease_expires_at < now() THEN 'lease' ELSE 'heartbeat' END AS missed
+  FROM jobs
   WHERE status = 'RUNNING' AND (lease_expires_at < now() OR lease_owner = ANY($1::text[]))
   LIMIT {BATCH} FOR UPDATE SKIP LOCKED),
 d AS (
@@ -49,11 +58,14 @@ d AS (
 a AS (
   UPDATE job_attempts a SET outcome = 'ABANDONED', finished_at = now(),
          error_class = d.last_error_class, error = d.last_error
-  FROM d WHERE a.job_id = d.id AND a.attempt = d.attempt),
+  FROM d WHERE a.job_id = d.id AND a.attempt = d.attempt
+  RETURNING a.job_id, a.claimed_at),
 o AS (
   {OUTBOX}
   SELECT {dead_letter_values("d")} FROM d WHERE d.status = 'DEAD')
-SELECT id, attempt, status, last_error FROM d
+SELECT d.id, d.attempt, d.status, d.last_error, d.job_type, d.trace_context,
+       lost.worker, lost.missed, a.claimed_at
+FROM d JOIN lost ON lost.id = d.id LEFT JOIN a ON a.job_id = d.id
 """
 
 # Crash point 17: queued for a long time with nothing left to publish. The job may
@@ -87,16 +99,39 @@ async def reap_once(conn: asyncpg.Connection, dead_workers: list[str], s: Settin
         if rows:
             crash_point("reaper.before_commit")
     for r in rows:
+        report_lost(r)
+    return len(rows)
+
+
+def report_lost(r: asyncpg.Record) -> None:
+    """A killed worker cannot send its own spans, so its attempt is added to the trace here."""
+    span = tracer.start_span(
+        "job.abandoned",
+        extract(r["trace_context"]),
+        start_time=nanos(r["claimed_at"]) if r["claimed_at"] else None,
+        attributes={
+            "djs.job.id": str(r["id"]),
+            "djs.job.type": r["job_type"],
+            "djs.attempt": r["attempt"],
+            "djs.worker.id": r["worker"],  # the lost worker, not this process
+            "djs.missed": r["missed"],
+            "djs.new_status": r["status"],
+        },
+    )
+    span.set_status(StatusCode.ERROR, r["last_error"])
+    with use_span(span, end_on_exit=True):
         log.warning(
             "job recovered from lost worker",
             extra={
                 "job_id": r["id"],
                 "attempt": r["attempt"],
                 "new_status": r["status"],
+                "lost_worker_id": r["worker"],
+                "missed": r["missed"],
                 "error": r["last_error"],
             },
         )
-    return len(rows)
+    recovered.add(1, {"job_type": r["job_type"], "missed": r["missed"]})
 
 
 async def sweep_once(conn: asyncpg.Connection, s: Settings) -> int:
@@ -188,7 +223,7 @@ async def run_promoter(pool: asyncpg.Pool, s: Settings, stop: asyncio.Event) -> 
 async def run_reaper(pool: asyncpg.Pool, redis: Redis, s: Settings, stop: asyncio.Event) -> None:
     heartbeats = Heartbeats(redis, s.redis_trust_seconds)
     leadership = Leadership(redis, max(5, s.reaper_interval_seconds * 5))
-    next_sweep = 0.0
+    next_sweep = next_measure = 0.0
     while not stop.is_set():
         try:
             if await leadership.mine():
@@ -202,8 +237,13 @@ async def run_reaper(pool: asyncpg.Pool, redis: Redis, s: Settings, stop: asynci
                     if time.monotonic() >= next_sweep:
                         await sweep_once(conn, s)
                         next_sweep = time.monotonic() + s.sweep_interval_seconds
+                    if time.monotonic() >= next_measure:
+                        await backlog.measure(conn)
+                        next_measure = time.monotonic() + backlog.INTERVAL_SECONDS
             else:
+                backlog.forget()
                 heartbeats.steady_since = None  # start fresh if this one becomes leader
         except TRANSIENT_ERRORS as e:
             log.warning("reaper failed; will retry", extra={"error": repr(e)})
+            backlog.forget()
         await asyncio.sleep(s.reaper_interval_seconds)

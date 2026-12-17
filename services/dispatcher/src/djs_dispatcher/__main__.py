@@ -1,11 +1,14 @@
 import asyncio
 import logging
+import os
 import signal
+import socket
 
 from djs_common.cache import create_redis
 from djs_common.config import Settings
 from djs_common.db import create_pool
 from djs_common.log import setup_logging
+from djs_common.telemetry import setup_telemetry
 
 from .recovery import run_promoter, run_reaper
 from .relay import KafkaPublisher, run_relay
@@ -14,6 +17,9 @@ from .relay import KafkaPublisher, run_relay
 async def run() -> None:
     s = Settings()
     setup_logging("dispatcher", s.service_version, s.log_level)
+    stop_telemetry = setup_telemetry(
+        "dispatcher", s.service_version, f"dispatcher-{socket.gethostname()}-{os.getpid()}"
+    )
     stop = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
@@ -27,6 +33,7 @@ async def run() -> None:
         group.create_task(run_reaper(pool, redis, s, stop))
     await redis.aclose()
     await pool.close()
+    await asyncio.to_thread(stop_telemetry)
 
 
 def main() -> None:

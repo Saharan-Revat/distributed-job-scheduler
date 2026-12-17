@@ -14,6 +14,7 @@ import subprocess
 import sys
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import httpx
@@ -25,6 +26,7 @@ from djs_worker.store import JobStore
 from djs_worker.worker import Worker
 
 from tests.contracts import check_contract
+from tests.otlp import Collector
 
 JAVA = Path(__file__).parents[2] / "services/worker-java"
 JAVA_HOME = os.environ.get("JAVA_HOME")
@@ -127,9 +129,9 @@ async def effects(pool):
     return await pool.fetchval("SELECT count(*) FROM job_effects")
 
 
-async def start_api(start, crash=None):
+async def start_api(start, crash=None, **extra):
     port = free_port()
-    process = start("tests.crash.api_process", crash=crash, PORT=port)
+    process = start("tests.crash.api_process", crash=crash, PORT=port, **extra)
     client = httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=10)
     async with asyncio.timeout(20):
         while True:
@@ -484,6 +486,68 @@ async def test_runtimes_fail_separately(start, java_worker, pool, submit):
         assert await pool.fetchval(status, waiting) == "QUEUED"
         workers[dead] = start({"python": "djs_worker", "java": "worker-java"}[dead])
         await until(pool, status, "SUCCEEDED", waiting)
+
+
+@pytest.fixture
+def collector():
+    collector = Collector()
+    yield collector
+    collector.close()
+
+
+async def test_one_trace_shows_both_attempts_of_a_crashed_job(start, rt, pool, collector):
+    """The worker dies before it sends anything about the attempt. The reaper fills the gap."""
+    otel = {"OTEL_EXPORTER_OTLP_ENDPOINT": collector.endpoint}
+    _, client = await start_api(start, **otel)
+    start("djs_dispatcher", **otel)
+    doomed = start(rt.worker, crash="worker.after_claim", **otel)
+    r = await client.post("/v1/jobs", json=rt.bench(), headers={"Idempotency-Key": "k"})
+    await died(doomed)
+    start(rt.worker, **otel)
+    await job_is(pool, "SUCCEEDED")
+    job = (await client.get(r.headers["Location"])).json()
+    async with asyncio.timeout(10):
+        while not collector.named("job.run"):  # noqa: ASYNC110 - polling
+            await asyncio.sleep(0.05)
+    await client.aclose()
+
+    [submit] = collector.named("job.submit")
+    publishes = collector.named("job.publish")
+    [lost] = collector.named("job.abandoned")
+    [claim] = collector.named("job.claim")
+    [run] = collector.named("job.run")
+    spans = [submit, *publishes, lost, claim, run]
+    assert {s.trace_id for s in spans} == {job["trace_id"]}
+    # API -> relay -> Kafka -> worker, each step hanging from the one before.
+    assert [p.parent for p in publishes] == [submit.id] * 2
+    assert [p.attributes["djs.reason"] for p in publishes] == ["SUBMIT", "RECOVERY"]
+    # Kafka may also deliver the first message again, and either one can start attempt 2.
+    assert claim.parent in {p.id for p in publishes}
+    assert (lost.parent, run.parent) == (submit.id, claim.id)
+
+    first, second = job["attempts"]
+    assert lost.attributes["djs.worker.id"] == first["worker_id"] and lost.failed
+    assert run.attributes["djs.worker.id"] == second["worker_id"] != first["worker_id"]
+    assert [s.attributes["djs.attempt"] for s in (lost, claim, run)] == [1, 2, 2]
+    assert run.attributes["djs.outcome"] == "succeeded" and not run.failed
+    assert run.service == f"worker-{rt.name}" and lost.service == "dispatcher"
+    claimed_at = datetime.fromisoformat(first["claimed_at"]).timestamp()
+    assert abs(lost.start / 1e9 - claimed_at) < 0.001
+    assert lost.end <= claim.start
+
+
+async def test_jobs_and_shutdown_do_not_need_the_collector(start, rt, pool, submit):
+    with socket.socket() as silent:  # accepts connections and never answers
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(50)
+        otel = {"OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{silent.getsockname()[1]}"}
+        dispatcher, worker = start("djs_dispatcher", **otel), start(rt.worker, **otel)
+        for i in range(20):
+            await submit(key=f"k{i}", **rt.bench(work_ms=10))
+        await until(pool, "SELECT count(*) FROM jobs WHERE status = 'SUCCEEDED'", 20, seconds=15)
+        for process in (worker, dispatcher):
+            process.terminate()
+            assert await asyncio.to_thread(process.wait, 15) in (0, 128 + signal.SIGTERM)
 
 
 def find_dead_letter(bootstrap, matches):

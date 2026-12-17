@@ -25,6 +25,10 @@ from djs_common.crash import crash_point
 from djs_common.db import TRANSIENT_ERRORS
 from djs_common.ids import uuid7
 from djs_common.jobs import DLQ_TOPIC, JobMessage, Priority, Runtime, retry_topic, submit_topic
+from djs_common.telemetry import SECONDS, extract, meter, nanos, tracer
+from opentelemetry.context import Context
+from opentelemetry.metrics import Observation
+from opentelemetry.trace import Span, SpanKind, StatusCode, set_span_in_context
 from pydantic import ValidationError
 from redis.asyncio import Redis
 
@@ -35,6 +39,19 @@ log = logging.getLogger(__name__)
 KAFKA_LOG = logging.getLogger("librdkafka")
 RAW_LIMIT = 64 * 1024
 TICK = 0.1  # longest wait, in seconds, between polls
+
+queue_time = meter.create_histogram(
+    "djs.job.queue",
+    unit="s",
+    description="From the job being queued to a worker claiming it",
+    explicit_bucket_boundaries_advisory=SECONDS,
+)
+run_time = meter.create_histogram(
+    "djs.job.duration",
+    unit="s",
+    description="From claim to recorded result, by outcome",
+    explicit_bucket_boundaries_advisory=SECONDS,
+)
 
 
 def new_worker_id() -> str:
@@ -132,7 +149,15 @@ class Worker:
             Lane(self, "retry", retry_topic(python), s.slots_retry),
         ]
 
+    def _busy(self, _options) -> list[Observation]:
+        return [Observation(len(lane.running), {"lane": lane.name}) for lane in self.lanes]
+
+    def _slots(self, _options) -> list[Observation]:
+        return [Observation(lane.slots, {"lane": lane.name}) for lane in self.lanes]
+
     async def run(self, stop: asyncio.Event) -> None:
+        meter.create_observable_gauge("djs.worker.busy", [self._busy], description="Jobs running")
+        meter.create_observable_gauge("djs.worker.slots", [self._slots], description="Job limit")
         await self._beat()  # be visibly alive before claiming anything
         async with asyncio.TaskGroup() as background:
             helpers = [
@@ -205,7 +230,32 @@ class Worker:
                     continue
                 handler.cancel()
 
-    async def run_job(self, job: Claimed) -> None:
+    async def run_job(self, job: Claimed, context: Context | None = None) -> None:
+        """Run a claimed job. `context` is its claim span."""
+        begun = time.perf_counter()
+        with tracer.start_as_current_span(
+            "job.run",
+            context,
+            attributes={
+                "djs.job.id": str(job.id),
+                "djs.job.type": job.job_type,
+                "djs.attempt": job.attempt,
+                "djs.worker.id": self.store.worker_id,
+            },
+        ) as span:
+            outcome = "unrecorded"
+            try:
+                outcome = await self._run_job(job, span)
+            finally:
+                seconds = time.perf_counter() - begun
+                span.set_attribute("djs.outcome", outcome)
+                if outcome in ("lost", "discarded", "unrecorded"):
+                    span.set_status(StatusCode.ERROR, outcome)
+                run_time.record(seconds, {"job_type": job.job_type, "outcome": outcome})
+
+    async def _run_job(self, job: Claimed, span: Span) -> str:
+        """Return the outcome: succeeded, failed, dead, cancelled, lost, discarded (another
+        attempt owns the job) or unrecorded (the database could not be reached)."""
         crash_point("worker.in_handler")
         started, key = datetime.now(UTC), (job.id, job.attempt)
         fields = {"job_id": job.id, "attempt": job.attempt, "job_type": job.job_type}
@@ -218,25 +268,38 @@ class Worker:
                     lambda: self.store.succeed(job, started, effects), fields
                 )
                 crash_point("worker.after_finish")
+                outcome = "succeeded"
+                if owned:
+                    log.info("job succeeded", extra=fields)
             except asyncio.CancelledError:
                 if not handler.cancelled():  # the worker itself is shutting down
                     handler.cancel()
                     raise
-                owned = None
-                if self.stopped_for.get(key) == "cancelled":
+                owned, outcome = True, self.stopped_for.get(key, "lost")
+                if outcome == "cancelled":
                     owned = await self._record(lambda: self.store.cancelled(job, started), fields)
-                log.info("job stopped", extra={**fields, "reason": self.stopped_for.get(key)})
+                log.info("job stopped", extra={**fields, "reason": outcome})
             except Exception as error:  # from the handler, or effects Postgres rejected
                 crash_point("worker.before_fail")
                 retryable = is_retryable(error)
-                owned = await self._record(
-                    lambda error=error: self.store.fail(job, started, error, retryable), fields
-                )
+                span.record_exception(error)
+                span.set_status(StatusCode.ERROR, repr(error)[:500])
+
+                async def fail(error=error):
+                    return await self.store.fail(job, started, error, retryable) or False
+
+                owned = await self._record(fail, fields)
+                outcome = "dead" if owned == "DEAD" else "failed"
+                if owned == "CANCELLED":
+                    outcome = "cancelled"
                 log.warning(
-                    "job failed", extra={**fields, "error": repr(error), "new_status": owned}
+                    "job failed",
+                    extra={**fields, "error": repr(error), "new_status": owned or None},
                 )
             if owned is False:
                 log.warning("result discarded; attempt no longer owns the job", extra=fields)
+                return "discarded"
+            return "unrecorded" if owned is None else outcome
         finally:
             self.active.pop(key, None)
             self.stopped_for.pop(key, None)
@@ -248,14 +311,17 @@ class Worker:
         Writing again is safe: the second write matches no row.
         """
         deadline = time.monotonic() + self.s.lease_seconds
-        while True:
-            try:
-                return await write()
-            except TRANSIENT_ERRORS as e:
-                if time.monotonic() > deadline:
-                    log.error("result not recorded", extra={**fields, "error": repr(e)})
-                    return None
-                await asyncio.sleep(0.5)
+        with tracer.start_as_current_span("job.record") as span:
+            while True:
+                try:
+                    return await write()
+                except TRANSIENT_ERRORS as e:
+                    span.record_exception(e)
+                    if time.monotonic() > deadline:
+                        log.error("result not recorded", extra={**fields, "error": repr(e)})
+                        span.set_status(StatusCode.ERROR, "not recorded")
+                        return None
+                    await asyncio.sleep(0.5)
 
 
 class Lane:
@@ -332,10 +398,12 @@ class Lane:
         """Start the waiting jobs. On any failure the messages stay pending, so their
         offsets are not committed and nothing is lost."""
         batch = [self.pending[i] for i in range(min(free, len(self.pending)))]
-        ids, bad = [], []
+        read: dict[UUID, tuple[JobMessage, Message]] = {}  # the same job can arrive twice
+        bad = []
         for msg in batch:
             try:
-                ids.append(JobMessage.model_validate_json(msg.value() or b"").job_id)
+                job_message = JobMessage.model_validate_json(msg.value() or b"")
+                read[job_message.job_id] = (job_message, msg)
             except ValidationError as e:
                 bad.append((msg, str(e)))
         crash_point("worker.before_claim")
@@ -345,8 +413,9 @@ class Lane:
                 log.warning("dead-letter write failed; will retry")
                 await asyncio.sleep(1)
                 return
+        before = datetime.now(UTC)
         try:
-            claimed = await self.worker.store.claim(ids) if ids else []
+            claimed = await self.worker.store.claim(list(read)) if read else []
         except TRANSIENT_ERRORS as e:
             log.warning("claim failed; will retry", extra={"error": repr(e)})
             await asyncio.sleep(1)
@@ -356,12 +425,52 @@ class Lane:
         for _ in batch:
             self.pending.popleft()
         for job in claimed:
-            task = asyncio.create_task(self.worker.run_job(job))
+            context = self._report_claim(job, *read[job.id], before)
+            task = asyncio.create_task(self.worker.run_job(job, context))
             self.running.add(task)
             task.add_done_callback(self._job_done)
-        if len(claimed) < len(ids):
-            log.info("skipped jobs not waiting", extra={"count": len(ids) - len(claimed)})
+        if len(claimed) < len(read):
+            log.info("skipped jobs not waiting", extra={"count": len(read) - len(claimed)})
         self._store_offsets(batch)
+
+    def _report_claim(
+        self, job: Claimed, message: JobMessage, raw: Message, before: datetime
+    ) -> Context:
+        """A span that is already over, so it is sent even if this worker dies in the handler."""
+        waited = max(0.0, (datetime.now(UTC) - message.enqueued_at).total_seconds())
+        # Not the message's reason: after a crash, the first message may be delivered again.
+        queue_time.record(waited, {"lane": self.name, "first_attempt": job.attempt == 1})
+        headers = {k: (v or b"").decode(errors="replace") for k, v in raw.headers() or []}
+        with tracer.start_as_current_span(
+            "job.claim",
+            extract(headers),  # the relay's job.publish span
+            kind=SpanKind.CONSUMER,
+            start_time=nanos(before),
+            attributes={
+                "djs.job.id": str(job.id),
+                "djs.job.type": job.job_type,
+                "djs.attempt": job.attempt,
+                "djs.worker.id": self.worker.store.worker_id,
+                "djs.reason": message.reason,
+                "djs.queue.ms": round(waited * 1000),
+                "messaging.system": "kafka",
+                "messaging.destination.name": raw.topic(),
+                "messaging.destination.partition.id": str(raw.partition()),
+                "messaging.kafka.offset": raw.offset(),
+            },
+        ) as span:
+            log.info(
+                "job claimed",
+                extra={
+                    "job_id": job.id,
+                    "attempt": job.attempt,
+                    "job_type": job.job_type,
+                    "worker_id": self.worker.store.worker_id,
+                    "reason": message.reason,
+                    "queue_ms": round(waited * 1000),
+                },
+            )
+        return set_span_in_context(span)
 
     def _job_done(self, task: asyncio.Task) -> None:
         self.running.discard(task)

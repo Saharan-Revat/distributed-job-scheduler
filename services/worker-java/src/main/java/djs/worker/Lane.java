@@ -1,12 +1,20 @@
 package djs.worker;
 
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.SpanKind;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.context.Scope;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -38,8 +46,13 @@ final class Lane implements ConsumerRebalanceListener {
   private static final Logger log = LoggerFactory.getLogger(Lane.class);
   private static final Duration TICK = Duration.ofMillis(100);
 
+  /** A message and its parsed form. */
+  private record Read(JobMessage job, ConsumerRecord<byte[], byte[]> message) {}
+
   private final Worker worker;
   private final String topic;
+  private final String name;
+  private final int size;
   private final Semaphore slots;
   private final Consumer<byte[], byte[]> consumer;
   // Read from Kafka, not claimed yet.
@@ -51,8 +64,22 @@ final class Lane implements ConsumerRebalanceListener {
   Lane(Worker worker, String topic, int size, Consumer<byte[], byte[]> consumer) {
     this.worker = worker;
     this.topic = topic;
+    this.name = topic.substring(topic.lastIndexOf('.') + 1);
+    this.size = size;
     this.slots = new Semaphore(size);
     this.consumer = consumer;
+  }
+
+  String name() {
+    return name;
+  }
+
+  int size() {
+    return size;
+  }
+
+  int busy() {
+    return size - slots.availablePermits();
   }
 
   void run(CountDownLatch stop) throws InterruptedException {
@@ -105,11 +132,12 @@ final class Lane implements ConsumerRebalanceListener {
    */
   private void claimAndStart(int free, CountDownLatch stop) throws InterruptedException {
     List<ConsumerRecord<byte[], byte[]>> batch = pending.stream().limit(free).toList();
-    List<UUID> ids = new ArrayList<>();
+    Map<UUID, Read> read = new LinkedHashMap<>(); // the same job can arrive twice
     List<DeadLetters.Unreadable> bad = new ArrayList<>();
     for (var message : batch) {
       try {
-        ids.add(JobMessage.parse(message.value()).jobId());
+        JobMessage job = JobMessage.parse(message.value());
+        read.put(job.jobId(), new Read(job, message));
       } catch (JobMessage.UnreadableMessage e) {
         bad.add(new DeadLetters.Unreadable(message, e.getMessage()));
       }
@@ -126,9 +154,10 @@ final class Lane implements ConsumerRebalanceListener {
         return;
       }
     }
+    Instant before = Instant.now();
     List<Job> jobs;
     try {
-      jobs = ids.isEmpty() ? List.of() : worker.store.claim(ids);
+      jobs = read.isEmpty() ? List.of() : worker.store.claim(List.copyOf(read.keySet()));
     } catch (SQLException e) {
       if (!Database.isTransient(e)) {
         throw new IllegalStateException("claim rejected", e);
@@ -142,7 +171,7 @@ final class Lane implements ConsumerRebalanceListener {
     }
     for (Job job : jobs) {
       slots.acquire(); // never waits: at most `free` jobs were claimed
-      worker.start(job, slots::release);
+      worker.start(job, reportClaim(job, read.get(job.id()), before), slots::release);
     }
     for (var message : batch) {
       pending.remove();
@@ -150,9 +179,53 @@ final class Lane implements ConsumerRebalanceListener {
           new TopicPartition(message.topic(), message.partition()),
           new OffsetAndMetadata(message.offset() + 1));
     }
-    if (jobs.size() < ids.size()) {
-      log.atInfo().addKeyValue("count", ids.size() - jobs.size()).log("skipped jobs not waiting");
+    if (jobs.size() < read.size()) {
+      log.atInfo().addKeyValue("count", read.size() - jobs.size()).log("skipped jobs not waiting");
     }
+  }
+
+  /** A span that is already over, so it is sent even if this worker dies in the handler. */
+  private Context reportClaim(Job job, Read read, Instant before) {
+    Duration waited = Duration.between(read.job().enqueuedAt().toInstant(), Instant.now());
+    long queueMs = Math.max(0, waited.toMillis());
+    String reason = read.job().reason();
+    worker.telemetry.queueTime.record(
+        Math.max(0, waited.toNanos() / 1e9),
+        Attributes.of(
+            AttributeKey.stringKey("lane"),
+            name,
+            // Not the message's reason: after a crash, the first message may be delivered again.
+            AttributeKey.booleanKey("first_attempt"),
+            job.attempt() == 1));
+    ConsumerRecord<byte[], byte[]> message = read.message();
+    Span span =
+        worker
+            .telemetry
+            .tracer
+            .spanBuilder("job.claim")
+            .setParent(Telemetry.contextOf(message.headers())) // the relay's job.publish span
+            .setSpanKind(SpanKind.CONSUMER)
+            .setStartTimestamp(before)
+            .setAllAttributes(Telemetry.attributes(job, worker.store.workerId))
+            .setAttribute("djs.reason", reason)
+            .setAttribute("djs.queue.ms", queueMs)
+            .setAttribute("messaging.system", "kafka")
+            .setAttribute("messaging.destination.name", message.topic())
+            .setAttribute(
+                "messaging.destination.partition.id", Integer.toString(message.partition()))
+            .setAttribute("messaging.kafka.offset", message.offset())
+            .startSpan();
+    Context context = Context.root().with(span);
+    try (Scope scope = context.makeCurrent()) {
+      Worker.fields(log.atInfo(), job)
+          .addKeyValue("worker_id", worker.store.workerId)
+          .addKeyValue("reason", reason)
+          .addKeyValue("queue_ms", queueMs)
+          .log("job claimed");
+    } finally {
+      span.end();
+    }
+    return context;
   }
 
   private void commitEverySecond() {

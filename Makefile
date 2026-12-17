@@ -6,7 +6,7 @@ endif
 export VERSION ?= $(shell git describe --always --dirty)
 MVN := cd services/worker-java && ./mvnw -q
 
-.PHONY: crash-demo runtimes-demo worker-sql test-crash vm-up vm-down up down reset logs test test-unit lint demo spike-db
+.PHONY: trace-demo crash-demo runtimes-demo worker-sql test-crash vm-up vm-down up down reset logs test test-unit lint demo spike-db
 
 vm-up: ## Start the project VM (8 CPUs, 10 GB)
 	colima start djs --cpus 8 --memory 10 --disk 60 --activate=false
@@ -49,6 +49,9 @@ crash-demo: ## Phase 2: kill -9 one Python and one Java worker mid-job and check
 
 runtimes-demo: ## Phase 3: kill every worker of one language and check the other is unaffected
 	uv run --no-project scripts/demo_runtimes.py
+
+trace-demo: ## Phase 4: kill a job's worker, then read both attempts from one trace
+	uv run --no-project scripts/demo_trace.py
 
 worker-sql: ## Copy the Python worker's SQL to the Java worker
 	uv run python scripts/export_worker_sql.py

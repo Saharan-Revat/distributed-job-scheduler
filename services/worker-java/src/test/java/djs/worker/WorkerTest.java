@@ -5,6 +5,16 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.opentelemetry.api.OpenTelemetry;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.sdk.OpenTelemetrySdk;
+import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
+import io.opentelemetry.sdk.trace.SdkTracerProvider;
+import io.opentelemetry.sdk.trace.data.SpanData;
+import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
+import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
@@ -16,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.MockConsumer;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -50,6 +61,10 @@ class WorkerTest {
   }
 
   private static Worker worker(JobStore store) {
+    return worker(store, OpenTelemetry.noop());
+  }
+
+  private static Worker worker(JobStore store, OpenTelemetry otel) {
     Heartbeat none =
         new Heartbeat() {
           @Override
@@ -58,12 +73,13 @@ class WorkerTest {
           @Override
           public void remove() {}
         };
-    return new Worker(store, null, none, SETTINGS);
+    return new Worker(store, null, none, Telemetry.of(otel), SETTINGS);
   }
 
   private static void runOne(JobStore store, String payload) throws InterruptedException {
     CountDownLatch done = new CountDownLatch(1);
-    worker(store).start(new Job(Ids.uuid7(), 1, "bench.java", payload), done::countDown);
+    worker(store)
+        .start(new Job(Ids.uuid7(), 1, "bench.java", payload), Context.root(), done::countDown);
     assertTrue(done.await(10, TimeUnit.SECONDS));
   }
 
@@ -158,6 +174,42 @@ class WorkerTest {
     stop.countDown();
     thread.join(10_000);
     assertTrue(consumer.closed());
+  }
+
+  @Test
+  void failedJobIsOneSpanInTheMessagesTrace() throws Exception {
+    InMemorySpanExporter spans = InMemorySpanExporter.create();
+    try (SdkTracerProvider provider =
+        SdkTracerProvider.builder().addSpanProcessor(SimpleSpanProcessor.create(spans)).build()) {
+      OpenTelemetry otel = OpenTelemetrySdk.builder().setTracerProvider(provider).build();
+      String trace = "0af7651916cd43dd8448eb211c80319c";
+      byte[] header = ("00-" + trace + "-b7ad6b7169203331-01").getBytes(StandardCharsets.UTF_8);
+      Context context = Telemetry.contextOf(new RecordHeaders().add("traceparent", header));
+      CountDownLatch done = new CountDownLatch(1);
+      worker(new FakeStore(), otel)
+          .start(new Job(Ids.uuid7(), 3, "nope", "{}"), context, done::countDown);
+      assertTrue(done.await(10, TimeUnit.SECONDS));
+
+      SpanData run =
+          spans.getFinishedSpanItems().stream()
+              .filter(s -> s.getName().equals("job.run"))
+              .findFirst()
+              .orElseThrow();
+      assertEquals(trace, run.getTraceId());
+      assertEquals("b7ad6b7169203331", run.getParentSpanId());
+      assertEquals(StatusCode.ERROR, run.getStatus().getStatusCode());
+      assertEquals("failed", run.getAttributes().get(Telemetry.OUTCOME));
+      assertEquals(3, run.getAttributes().get(Telemetry.ATTEMPT));
+      assertEquals("w1", run.getAttributes().get(Telemetry.WORKER_ID));
+    }
+  }
+
+  @Test
+  void damagedTraceHeadersStartANewTrace() {
+    var headers = new RecordHeaders().add("traceparent", new byte[] {(byte) 0xff, 0});
+    assertFalse(Span.fromContext(Telemetry.contextOf(headers)).getSpanContext().isValid());
+    assertFalse(
+        Span.fromContext(Telemetry.contextOf(new RecordHeaders())).getSpanContext().isValid());
   }
 
   @Test

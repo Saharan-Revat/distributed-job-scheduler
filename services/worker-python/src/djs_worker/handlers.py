@@ -9,6 +9,8 @@ from collections.abc import Awaitable, Callable
 
 import httpx
 from djs_common.config import Settings
+from djs_common.telemetry import inject, tracer
+from opentelemetry.trace import SpanKind
 from pydantic import BaseModel, Field, ValidationError
 
 from .store import Claimed, Effect
@@ -72,8 +74,19 @@ class Handlers:
     async def http_call(self, job: Claimed) -> list[Effect]:
         """The job ID is the same on every attempt, so the other side can spot repeats."""
         p = HttpCall.model_validate(job.payload)
-        r = await self.http.post("/calls", json=p.data, headers={"Idempotency-Key": str(job.id)})
-        if 400 <= r.status_code < 500 and r.status_code not in (408, 429):
-            raise PermanentError(f"downstream rejected the call: {r.status_code}")
-        r.raise_for_status()
+        with tracer.start_as_current_span(
+            "POST /calls",
+            kind=SpanKind.CLIENT,
+            attributes={
+                "http.request.method": "POST",
+                "server.address": self.http.base_url.host,
+                "url.full": f"{self.http.base_url}calls",
+            },
+        ) as span:
+            headers = {"Idempotency-Key": str(job.id)} | inject()
+            r = await self.http.post("/calls", json=p.data, headers=headers)
+            span.set_attribute("http.response.status_code", r.status_code)
+            if 400 <= r.status_code < 500 and r.status_code not in (408, 429):
+                raise PermanentError(f"downstream rejected the call: {r.status_code}")
+            r.raise_for_status()
         return [Effect("http.call", 1)]

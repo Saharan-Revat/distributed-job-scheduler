@@ -1,5 +1,11 @@
 package djs.worker;
 
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.context.Context;
+import io.opentelemetry.context.Scope;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -31,11 +37,18 @@ final class Worker {
 
   final JobStore store;
   final DeadLetters deadLetters;
+  final Telemetry telemetry;
   private final Heartbeat heartbeat;
   private final Settings s;
   private final Map<Job.Key, Attempt> active = new ConcurrentHashMap<>();
 
-  Worker(JobStore store, DeadLetters deadLetters, Heartbeat heartbeat, Settings s) {
+  Worker(
+      JobStore store,
+      DeadLetters deadLetters,
+      Heartbeat heartbeat,
+      Telemetry telemetry,
+      Settings s) {
+    this.telemetry = telemetry;
     this.store = store;
     this.deadLetters = deadLetters;
     this.heartbeat = heartbeat;
@@ -53,6 +66,16 @@ final class Worker {
     sizes.forEach(
         (name, size) ->
             lanes.add(new Lane(this, "jobs.java." + name, size, Kafka.consumer(s, name, size))));
+
+    AttributeKey<String> laneKey = AttributeKey.stringKey("lane");
+    telemetry.gauge(
+        "djs.worker.busy",
+        "Jobs running",
+        m -> lanes.forEach(l -> m.record(l.busy(), Attributes.of(laneKey, l.name()))));
+    telemetry.gauge(
+        "djs.worker.slots",
+        "Job limit",
+        m -> lanes.forEach(l -> m.record(l.size(), Attributes.of(laneKey, l.name()))));
 
     CountDownLatch finished = new CountDownLatch(1);
     heartbeat.beat(); // be visibly alive before claiming anything
@@ -155,8 +178,8 @@ final class Worker {
     }
   }
 
-  /** Run a claimed job on its own virtual thread. */
-  void start(Job job, Runnable whenDone) {
+  /** Run a claimed job on its own virtual thread. The context holds its claim span. */
+  void start(Job job, Context context, Runnable whenDone) {
     Attempt attempt = new Attempt(job);
     active.put(job.key(), attempt);
     Thread.ofVirtual()
@@ -164,7 +187,7 @@ final class Worker {
         .start(
             () -> {
               try {
-                runJob(attempt);
+                traceJob(attempt, context);
               } catch (Throwable t) {
                 // The lease is no longer renewed, so the reaper recovers the job.
                 fields(log.atError().setCause(t), job).log("job result could not be recorded");
@@ -175,7 +198,41 @@ final class Worker {
             });
   }
 
-  private void runJob(Attempt attempt) throws SQLException, InterruptedException {
+  private void traceJob(Attempt attempt, Context context)
+      throws SQLException, InterruptedException {
+    long begun = System.nanoTime();
+    Job job = attempt.job;
+    String outcome = "unrecorded";
+    Span span =
+        telemetry
+            .tracer
+            .spanBuilder("job.run")
+            .setParent(context)
+            .setAllAttributes(Telemetry.attributes(job, store.workerId))
+            .startSpan();
+    try (Scope scope = span.makeCurrent()) {
+      outcome = runJob(attempt, span);
+    } finally {
+      span.setAttribute(Telemetry.OUTCOME, outcome);
+      if (List.of("lost", "discarded", "unrecorded").contains(outcome)) {
+        span.setStatus(StatusCode.ERROR, outcome);
+      }
+      span.end();
+      telemetry.runTime.record(
+          (System.nanoTime() - begun) / 1e9,
+          Attributes.of(
+              AttributeKey.stringKey("job_type"),
+              job.type(),
+              AttributeKey.stringKey("outcome"),
+              outcome));
+    }
+  }
+
+  /**
+   * Returns the outcome: succeeded, failed, dead, cancelled, lost, discarded (another attempt owns
+   * the job) or unrecorded (the database could not be reached, or the worker is stopping).
+   */
+  private String runJob(Attempt attempt, Span span) throws SQLException, InterruptedException {
     CrashPoint.at("worker.in_handler");
     Job job = attempt.job;
     OffsetDateTime started = OffsetDateTime.now(ZoneOffset.UTC);
@@ -193,28 +250,50 @@ final class Worker {
       CrashPoint.at("worker.after_handler");
       List<Effect> done = effects;
       try {
-        warnIfNotOwned(record(job, () -> store.succeed(job, started, done)), job);
+        Boolean owned = record(job, () -> store.succeed(job, started, done));
         CrashPoint.at("worker.after_finish");
-        return;
+        if (Boolean.TRUE.equals(owned)) {
+          fields(log.atInfo(), job).log("job succeeded");
+        }
+        return outcome(owned, "succeeded", job);
       } catch (SQLException e) {
         error = e; // Postgres rejected the effects
       }
     } else if (stoppedFor != null) {
+      Boolean owned = true;
       if (stoppedFor.equals("cancelled")) {
-        warnIfNotOwned(record(job, () -> store.cancelled(job, started)), job);
+        owned = record(job, () -> store.cancelled(job, started));
       }
       fields(log.atInfo(), job).addKeyValue("reason", stoppedFor).log("job stopped");
-      return;
+      return outcome(owned, stoppedFor.equals("shutdown") ? "unrecorded" : stoppedFor, job);
     }
 
     CrashPoint.at("worker.before_fail");
     Throwable cause = error;
     boolean retryable = Handlers.isRetryable(cause);
-    String status = record(job, () -> store.fail(job, started, cause, retryable));
+    span.recordException(cause);
+    span.setStatus(StatusCode.ERROR, cause.toString());
+    // An empty status means that another attempt owns the job.
+    String status =
+        record(
+            job,
+            () -> {
+              String s = store.fail(job, started, cause, retryable);
+              return s == null ? "" : s;
+            });
     fields(log.atWarn(), job)
         .addKeyValue("error", cause)
-        .addKeyValue("new_status", status)
+        .addKeyValue("new_status", "".equals(status) ? null : status)
         .log("job failed");
+    Boolean owned = status == null ? null : (Boolean) !status.isEmpty();
+    return outcome(
+        owned,
+        switch (status) {
+          case "DEAD" -> "dead";
+          case "CANCELLED" -> "cancelled";
+          case null, default -> "failed";
+        },
+        job);
   }
 
   /**
@@ -226,29 +305,43 @@ final class Worker {
    */
   private <T> T record(Job job, Write<T> write) throws SQLException, InterruptedException {
     long deadline = System.nanoTime() + s.lease().toNanos();
-    while (true) {
-      try {
-        return write.run();
-      } catch (SQLException e) {
-        if (!Database.isTransient(e)) {
-          throw e;
+    Span span = telemetry.tracer.spanBuilder("job.record").startSpan();
+    try {
+      while (true) {
+        try {
+          return write.run();
+        } catch (SQLException e) {
+          span.recordException(e);
+          if (!Database.isTransient(e)) {
+            span.setStatus(StatusCode.ERROR, "rejected");
+            throw e;
+          }
+          if (System.nanoTime() > deadline) {
+            fields(log.atError(), job).addKeyValue("error", e).log("result not recorded");
+            span.setStatus(StatusCode.ERROR, "not recorded");
+            return null;
+          }
+          Thread.sleep(500);
         }
-        if (System.nanoTime() > deadline) {
-          fields(log.atError(), job).addKeyValue("error", e).log("result not recorded");
-          return null;
-        }
-        Thread.sleep(500);
       }
+    } finally {
+      span.end();
     }
   }
 
-  private static void warnIfNotOwned(Boolean owned, Job job) {
-    if (Boolean.FALSE.equals(owned)) {
+  /** The outcome, unless this attempt had lost the job or the result could not be written. */
+  private static String outcome(Boolean owned, String outcome, Job job) {
+    if (owned == null) {
+      return "unrecorded";
+    }
+    if (!owned) {
       fields(log.atWarn(), job).log("result discarded; attempt no longer owns the job");
+      return "discarded";
     }
+    return outcome;
   }
 
-  private static LoggingEventBuilder fields(LoggingEventBuilder event, Job job) {
+  static LoggingEventBuilder fields(LoggingEventBuilder event, Job job) {
     return event
         .addKeyValue("job_id", job.id())
         .addKeyValue("attempt", job.attempt())

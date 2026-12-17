@@ -5,9 +5,13 @@ Tests and demos can slow it down or make it fail through /control.
 
 import asyncio
 import os
+import socket
 from collections import Counter
+from contextlib import asynccontextmanager
 
 import uvicorn
+from djs_common.log import setup_logging
+from djs_common.telemetry import HTTP_TELEMETRY, setup_telemetry
 from fastapi import FastAPI, Header, Response
 from pydantic import BaseModel, Field
 
@@ -17,7 +21,16 @@ class Control(BaseModel):
     status: int = Field(default=200, ge=200, le=599)
 
 
-app = FastAPI(title="Stub downstream")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    name, version = "stub-downstream", os.environ.get("DJS_SERVICE_VERSION", "dev")
+    setup_logging(name, version)
+    stop_telemetry = setup_telemetry(name, version, f"{name}-{socket.gethostname()}")
+    yield
+    await asyncio.to_thread(stop_telemetry)
+
+
+app = FastAPI(title="Stub downstream", lifespan=lifespan, telemetry=HTTP_TELEMETRY)
 app.state.control = Control()
 received: Counter[str] = Counter()
 
@@ -45,7 +58,8 @@ async def stats():
 
 
 def main() -> None:
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8090")), access_log=False)
+    port = int(os.environ.get("PORT", "8090"))
+    uvicorn.run(app, host="0.0.0.0", port=port, access_log=False, log_config=None)
 
 
 if __name__ == "__main__":

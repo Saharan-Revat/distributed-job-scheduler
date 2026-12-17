@@ -8,6 +8,8 @@
   </appender>
   <logger name="org.apache.kafka" level="WARN"/>
   <logger name="com.zaxxer.hikari" level="WARN"/>
+  <!-- Warns on every start that our instance ID replaced the generated one. -->
+  <logger name="io.opentelemetry.sdk.resources.ResourceBuilder" level="ERROR"/>
   <root level="${DJS_LOG_LEVEL:-INFO}">
     <appender-ref ref="out"/>
   </root>

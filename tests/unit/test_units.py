@@ -1,7 +1,9 @@
 import json
 import logging
+import re
 import time
 import uuid
+from pathlib import Path
 
 import pytest
 from djs_api.schemas import MAX_PAYLOAD_BYTES, JobRequest
@@ -11,8 +13,10 @@ from djs_common.config import Settings
 from djs_common.ids import uuid7
 from djs_common.jobs import JOB_TYPES, all_topics, submit_topic
 from djs_common.log import JsonFormatter
+from djs_common.telemetry import SECONDS, extract
 from djs_worker.handlers import Handlers, PermanentError, is_retryable
 from djs_worker.store import Claimed, Effect
+from opentelemetry.trace import NonRecordingSpan, SpanContext, get_current_span, use_span
 from pydantic import ValidationError
 
 from scripts.export_worker_sql import expected
@@ -100,3 +104,21 @@ def test_logs_are_json_with_extra_fields():
     record = logging.makeLogRecord({"msg": "hi %s", "args": ("x",), "job_id": uuid7()})
     line = json.loads(JsonFormatter("api", "v1").format(record))
     assert line["msg"] == "hi x" and line["service"] == "api" and line["job_id"]
+
+
+def test_logs_inside_a_span_name_its_trace():
+    parent = NonRecordingSpan(SpanContext(0xABC, 0xDEF, is_remote=True))
+    with use_span(parent):
+        line = json.loads(JsonFormatter("api", "v1").format(logging.makeLogRecord({"msg": "x"})))
+    assert line["trace_id"] == f"{0xABC:032x}" and line["span_id"] == f"{0xDEF:016x}"
+
+
+def test_damaged_trace_headers_start_a_new_trace():
+    for headers in (None, {}, {"traceparent": "00-zz"}, {"traceparent": "\ufffd"}):
+        assert not get_current_span(extract(headers)).get_span_context().is_valid
+
+
+def test_both_workers_use_the_same_buckets():
+    java = Path("services/worker-java/src/main/java/djs/worker/Telemetry.java").read_text()
+    numbers = re.search(r"SECONDS =\s*List\.of\((.*?)\)", java, re.S)[1]
+    assert [float(n) for n in numbers.split(",")] == SECONDS

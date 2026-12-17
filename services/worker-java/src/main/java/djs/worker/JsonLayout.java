@@ -6,6 +6,8 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.LayoutBase;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.SpanContext;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 
@@ -41,6 +43,11 @@ public final class JsonLayout extends LayoutBase<ILoggingEvent> {
           default -> line.put(pair.key, pair.value.toString());
         }
       }
+    }
+    SpanContext span = Span.current().getSpanContext(); // layouts run on the logging thread
+    if (span.isValid()) {
+      line.put("trace_id", span.getTraceId());
+      line.put("span_id", span.getSpanId());
     }
     if (event.getThrowableProxy() != null) {
       line.put("exception", throwables.convert(event));

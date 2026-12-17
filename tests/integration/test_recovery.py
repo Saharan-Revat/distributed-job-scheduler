@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 
 import pytest
 from djs_common.cache import HEARTBEAT, create_redis
+from djs_dispatcher import backlog
 from djs_dispatcher.recovery import Heartbeats, Leadership, promote_once, reap_once, sweep_once
 from djs_worker.store import JobStore
 
@@ -147,3 +148,14 @@ async def test_one_leader_at_a_time(redis_client):
     assert await a.mine() and not await b.mine() and await a.mine()
     await asyncio.sleep(0.25)
     assert await b.mine() and not await a.mine()
+
+
+async def test_backlog_gauges_count_only_unfinished_work(pool, submit, claimed):
+    await claimed(key="running")
+    await submit(key="waiting")
+    async with pool.acquire() as conn:
+        await backlog.measure(conn)
+    assert (backlog._latest["queued"], backlog._latest["running"]) == (1, 1)
+    assert backlog._latest["outbox"] == 1 and backlog._latest["outbox_age"] > 0
+    backlog.forget()
+    assert backlog._states(None) == backlog._single("outbox")(None) == []

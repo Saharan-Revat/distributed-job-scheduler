@@ -82,6 +82,7 @@ class JobSummary(BaseModel):
 
 
 class JobView(JobSummary):
+    trace_id: str | None
     attempts: list[Attempt]
 
 

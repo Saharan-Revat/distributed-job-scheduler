@@ -1,5 +1,8 @@
+import asyncio
 import base64
 import logging
+import os
+import socket
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Literal
@@ -9,6 +12,7 @@ from djs_common.cache import IdempotencyCache, create_redis
 from djs_common.config import Settings
 from djs_common.db import TRANSIENT_ERRORS, create_pool
 from djs_common.log import setup_logging
+from djs_common.telemetry import HTTP_TELEMETRY, extract, meter, nanos, setup_telemetry, tracer
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -17,6 +21,7 @@ from . import store
 from .schemas import JobAccepted, JobPage, JobRequest, JobView
 
 log = logging.getLogger(__name__)
+submitted = meter.create_counter("djs.jobs.submitted", description="New jobs accepted")
 
 # Printable ASCII only, so a key can always be stored and logged.
 Key = Annotated[str, Header(min_length=1, max_length=200, pattern=r"^[\x21-\x7e]+$")]
@@ -37,6 +42,14 @@ def decode_cursor(cursor: str) -> tuple[datetime, UUID]:
         raise HTTPException(422, "invalid cursor") from None
 
 
+def operator_action(name: str, job_id: UUID, trace_context: dict | None) -> None:
+    """Show a cancel or requeue in the job's own trace."""
+    with tracer.start_as_current_span(
+        name, extract(trace_context), attributes={"djs.job.id": str(job_id)}
+    ):
+        log.info(name, extra={"job_id": job_id})
+
+
 class ReceivedAt:
     """Stamp each request before its body is read. Queue latency starts here."""
 
@@ -55,14 +68,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         setup_logging("api", s.service_version, s.log_level)
+        stop_telemetry = setup_telemetry(
+            "api", s.service_version, f"api-{socket.gethostname()}-{os.getpid()}"
+        )
         app.state.pool = await create_pool(s.database_url, s.db_pool_size)
         redis = create_redis(s.redis_url)
         app.state.cache = IdempotencyCache(redis)
         yield
         await redis.aclose()
         await app.state.pool.close()
+        await asyncio.to_thread(stop_telemetry)
 
-    app = FastAPI(title="Distributed Job Scheduler", version=s.service_version, lifespan=lifespan)
+    app = FastAPI(
+        title="Distributed Job Scheduler",
+        version=s.service_version,
+        lifespan=lifespan,
+        telemetry=HTTP_TELEMETRY,
+    )
     app.add_middleware(ReceivedAt)
 
     async def unavailable(request: Request, exc: Exception) -> JSONResponse:
@@ -90,19 +112,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         idempotency_key: Key,
         x_client_id: Key = "default",
     ):
-        try:
-            job_id, status, created = await store.submit(
-                app.state.pool,
-                req,
-                x_client_id,
-                idempotency_key,
-                request.state.received_at,
-                app.state.cache,
-            )
-        except store.IdempotencyConflict:
-            raise HTTPException(
-                409, "Idempotency-Key was already used with a different request"
-            ) from None
+        # FastAPI's own request span is the parent. It continues the client's trace, if any.
+        with tracer.start_as_current_span(
+            "job.submit",
+            start_time=nanos(request.state.received_at),
+            attributes={"djs.job.type": req.job_type, "djs.job.priority": req.priority},
+        ) as span:
+            try:
+                job_id, status, created = await store.submit(
+                    app.state.pool,
+                    req,
+                    x_client_id,
+                    idempotency_key,
+                    request.state.received_at,
+                    app.state.cache,
+                )
+            except store.IdempotencyConflict:
+                raise HTTPException(
+                    409, "Idempotency-Key was already used with a different request"
+                ) from None
+            span.set_attributes({"djs.job.id": str(job_id), "djs.replay": not created})
+            if created:
+                submitted.add(1, {"job_type": req.job_type, "priority": req.priority})
+                log.info("job accepted", extra={"job_id": job_id, "job_type": req.job_type})
         response.headers["Location"] = f"/v1/jobs/{job_id}"
         if not created:
             response.headers["Idempotent-Replay"] = "true"
@@ -140,17 +172,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/v1/jobs/{job_id}/cancel", status_code=202, response_model=JobAccepted)
     async def cancel_job(job_id: UUID, x_client_id: Key = "default"):
-        status = await store.cancel(app.state.pool, x_client_id, job_id)
-        if status is None:
+        row = await store.cancel(app.state.pool, x_client_id, job_id)
+        if row is None:
             if await store.status_of(app.state.pool, x_client_id, job_id) != "CANCELLED":
                 raise await explain_refusal(x_client_id, job_id, "cancel")
-            status = "CANCELLED"  # repeating a cancel is fine
-        return JobAccepted(id=job_id, status=status)
+            return JobAccepted(id=job_id, status="CANCELLED")  # repeating a cancel is fine
+        operator_action("job.cancel", job_id, row["trace_context"])
+        return JobAccepted(id=job_id, status=row["status"])
 
     @app.post("/v1/jobs/{job_id}/requeue", status_code=202, response_model=JobAccepted)
     async def requeue_job(job_id: UUID, x_client_id: Key = "default"):
-        if not await store.requeue(app.state.pool, x_client_id, job_id):
+        headers = await store.requeue(app.state.pool, x_client_id, job_id)
+        if headers is None:
             raise await explain_refusal(x_client_id, job_id, "requeue")
+        operator_action("job.requeue", job_id, headers)
         return JobAccepted(id=job_id, status="QUEUED")
 
     @app.get("/healthz")

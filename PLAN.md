@@ -1,6 +1,6 @@
 # Distributed Job Scheduler: Implementation Plan
 
-Status: phases 0 to 3 done; phase 4 next. Started: 2026-12-15.
+Status: phases 0 to 4 done; phase 5 next. Started: 2026-12-15.
 
 ## 0. Starting point and decisions
 
@@ -92,7 +92,7 @@ flowchart LR
 | `GET /v1/jobs?status=DEAD` | List failed jobs, cursor-paginated |
 | `POST /v1/jobs/{id}/requeue` | Run a dead job again |
 | `GET /v1/deployments` | Deployment history for the second project |
-| `/healthz`, `/readyz`, `/metrics` | Operations |
+| `/healthz`, `/readyz` | Operations. Metrics are sent to the collector, so there is no `/metrics` to scrape |
 
 ### Job types
 
@@ -340,6 +340,16 @@ To tune in phase 6: recovered jobs share the 4 retry slots per worker. In that c
 - Tracing from API to worker, JSON logs with `trace_id` and `job_id`, metrics, two dashboards.
 - Use the all-in-one `grafana/otel-lgtm` image locally to save memory.
 - **Demo:** open a crashed job's trace and see both attempts, both worker IDs and the recovery.
+
+**Result (2026-12-16):** the demo passes for a Python and a Java job. `make trace-demo` kills the worker mid-job, then reads both attempts, both worker IDs and the recovery back from Grafana's data sources, plus the job's logs from every service.
+- One job is one trace: API, relay, Kafka, worker, and the next attempt after a crash. Requeue and cancel are added to the same trace.
+- A crash test kills each worker right after its claim, before it can send anything. The dispatcher's `job.abandoned` span still names the dead worker and starts at the recorded claim time.
+- Another test points every service at a collector that never answers. Jobs finish and shutdown is not held up.
+- The collector reads logs from Docker's files, so a killed process loses none. It skips containers of other projects.
+- After a crash, Kafka may deliver the first message again, and that copy can start attempt 2. The pickup-time metric therefore separates first attempts by attempt number, not by message reason.
+- Tempo stores a trace with long quiet gaps in pieces, and its **search** may return only one piece. Reading a trace by ID always returned all of it. The job dashboard, and later the second project, must read by ID; the API returns the trace ID with each job.
+- In a few readings under light use, the Grafana container used about 570 to 690 MB, and each Java worker 180 to 235 MB, up from 175 MB before this phase.
+- Not measured yet: what tracing and the new per-job log lines cost at 1,000 jobs/sec. Phase 6 must record the trace ratio (`TRACE_RATIO`) and log level (`LOG_LEVEL`) with each result.
 
 ### Phase 5: Kubernetes and faults (days 11 to 12)
 - kind deployment, probes, resource limits, `deploy.sh` with deployment history, `inject.py`, nightly crash test.

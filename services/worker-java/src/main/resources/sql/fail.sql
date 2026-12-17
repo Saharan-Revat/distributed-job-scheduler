@@ -23,5 +23,5 @@ o AS (
          'runtime', d.runtime, 'priority', d.priority, 'attempt', d.attempt,
          'error_class', d.last_error_class, 'error', d.last_error,
          'failed_at', clock_timestamp()),
-       '{"schema-version": "1"}'::jsonb FROM d WHERE d.status = 'DEAD')
+       coalesce(d.trace_context, '{}') || '{"schema-version": "1"}' FROM d WHERE d.status = 'DEAD')
 SELECT status FROM d
