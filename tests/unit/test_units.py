@@ -1,6 +1,8 @@
+import asyncio
 import json
 import logging
 import re
+import socket
 import time
 import uuid
 from pathlib import Path
@@ -10,6 +12,7 @@ from djs_api.schemas import MAX_PAYLOAD_BYTES, JobRequest
 from djs_api.store import request_hash
 from djs_common.cache import IdempotencyCache
 from djs_common.config import Settings
+from djs_common.health import Health
 from djs_common.ids import uuid7
 from djs_common.jobs import JOB_TYPES, all_topics, submit_topic
 from djs_common.log import JsonFormatter
@@ -122,3 +125,43 @@ def test_both_workers_use_the_same_buckets():
     java = Path("services/worker-java/src/main/java/djs/worker/Telemetry.java").read_text()
     numbers = re.search(r"SECONDS =\s*List\.of\((.*?)\)", java, re.S)[1]
     assert [float(n) for n in numbers.split(",")] == SECONDS
+
+
+async def test_health_endpoints():
+    health = Health(stale_seconds=0.2)
+    server = await health.serve(free_port := _free_port())
+
+    async def get(path):
+        reader, writer = await asyncio.open_connection("127.0.0.1", free_port)
+        writer.write(f"GET {path} HTTP/1.1\r\n\r\n".encode())
+        status = (await reader.readline()).split()[1]
+        writer.close()
+        return int(status)
+
+    health.beat("loop")
+    assert (await get("/healthz"), await get("/readyz"), await get("/x")) == (200, 503, 404)
+    health.ready = True
+    assert await get("/readyz") == 200
+    await asyncio.sleep(0.3)  # the loop stopped reporting
+    assert (await get("/healthz"), await get("/readyz")) == (503, 503)
+    server.close()
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+async def test_bench_can_hold_memory():
+    effects = await Handlers(Settings()).run(job("bench.python", {"work_ms": 1, "alloc_mb": 8}))
+    assert effects == [Effect("bench", 1)]
+    with pytest.raises(ValidationError):
+        await Handlers(Settings()).run(job("bench.python", {"alloc_mb": 5000}))
+
+
+async def test_simulated_defect_fails_every_job_and_is_retried():
+    handlers = Handlers(Settings(simulated_defect=True))
+    with pytest.raises(KeyError) as e:
+        await handlers.run(job("ledger.credit", {"account": "a1", "amount": 5}))
+    assert is_retryable(e.value)

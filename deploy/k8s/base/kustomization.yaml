@@ -1,0 +1,34 @@
+# The whole system in one namespace. scripts/deploy.sh fills in the image version.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: djs
+resources:
+  - namespace.yaml
+  - postgres.yaml
+  - kafka.yaml
+  - redis.yaml
+  - observability.yaml
+  - api.yaml
+  - dispatcher.yaml
+  - workers.yaml
+  - stub-downstream.yaml
+configMapGenerator:
+  - name: djs-env
+    literals:
+      - DJS_DATABASE_URL=postgresql://djs:djs@postgres:5432/djs
+      - DJS_KAFKA_BOOTSTRAP=kafka:9092
+      - DJS_REDIS_URL=redis://redis:6379/0
+      - DJS_DOWNSTREAM_URL=http://stub-downstream:8090
+      - DJS_HEALTH_PORT=8081
+      - DJS_LOG_LEVEL=INFO
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://observability:4318
+      - OTEL_TRACES_SAMPLER=parentbased_traceidratio
+      - OTEL_TRACES_SAMPLER_ARG=1
+  - name: observability-config
+    files:
+      - collector-logs.yaml=../../observability/collector-logs-k8s.yaml
+      - dashboards.yaml=../../observability/dashboards.yaml
+  - name: dashboards
+    files:
+      - ../../observability/dashboards/djs-overview.json
+      - ../../observability/dashboards/djs-job.json

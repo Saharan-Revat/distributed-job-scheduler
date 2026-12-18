@@ -86,6 +86,18 @@ class JobView(JobSummary):
     attempts: list[Attempt]
 
 
+class Deployment(BaseModel):
+    id: int
+    service: str
+    version: str
+    image_digest: str | None
+    environment: str
+    status: str
+    started_at: datetime
+    finished_at: datetime | None
+    actor: str
+
+
 class JobPage(BaseModel):
     jobs: list[JobSummary]
     next_cursor: str | None

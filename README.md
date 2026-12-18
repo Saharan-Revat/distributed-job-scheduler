@@ -3,9 +3,10 @@
 Jobs submitted through a REST API run on Python and Java workers that can crash
 at any time. Delivery is at least once, with idempotent effects.
 
-**Status:** phase 4. Python and Java jobs survive killed workers, with retries, dead letters,
+**Status:** phase 5. Python and Java jobs survive killed workers, with retries, dead letters,
 cancellation and priority lanes. Each job is one trace across every service and attempt.
-Kubernetes is not built yet.
+It also runs on a local Kubernetes cluster (kind), with deployment history and
+fault injection.
 See [PLAN.md](PLAN.md).
 
 ## Setup (macOS, Apple silicon)
@@ -35,6 +36,24 @@ Submit a job:
 
 Job types are listed in `contracts/job-types.json`. `invoice.settle` is the Java
 counterpart of `ledger.credit` and takes `invoice` and `amount`.
+
+## Run it on Kubernetes (kind)
+
+Use Compose or kind, not both: they need the same memory and ports.
+
+    make down            # stop Compose first
+    make kind-up         # create the cluster, build, load and deploy everything
+    make k8s-crash-demo  # kill workers under load, then check every acknowledged job
+    make deploy          # roll out the current code; recorded in GET /v1/deployments
+    make kind-down       # delete the cluster and its data
+
+The API and Grafana use the same addresses as with Compose.
+
+Inject one fault at a time; each writes its true cause to `faults/answers/`, which no log,
+trace or metric contains:
+
+    uv run --no-project faults/inject.py --help
+    uv run --no-project faults/inject.py worker-freeze --target java --duration 40
 
 ## See what happened
 

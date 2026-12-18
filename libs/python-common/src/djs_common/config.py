@@ -40,3 +40,6 @@ class Settings(BaseSettings):
     downstream_url: str = "http://localhost:8090"
     downstream_timeout_seconds: float = 2
     shutdown_grace_seconds: int = 25
+    health_port: int = 0  # 0 means no health endpoints
+    # Fault injection only (faults/inject.py broken-deploy): handlers fail like a bad release.
+    simulated_defect: bool = False

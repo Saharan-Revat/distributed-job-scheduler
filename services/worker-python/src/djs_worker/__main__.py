@@ -21,7 +21,11 @@ async def run() -> None:
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)
     pool = await create_pool(s.database_url, s.db_pool_size)
     redis = create_redis(s.redis_url)
-    await Worker(JobStore(pool, worker_id, s), redis, s).run(stop)
+    worker = Worker(JobStore(pool, worker_id, s), redis, s)
+    health = await worker.health.serve(s.health_port)
+    await worker.run(stop)
+    if health:
+        health.close()
     await redis.aclose()
     await pool.close()
     await asyncio.to_thread(stop_telemetry)

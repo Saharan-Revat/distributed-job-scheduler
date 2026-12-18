@@ -8,3 +8,4 @@ target/
 *.tfvars
 .env
 results/.trial-*
+faults/answers/

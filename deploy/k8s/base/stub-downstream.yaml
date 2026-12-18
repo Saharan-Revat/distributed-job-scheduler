@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: Service
+metadata: { name: stub-downstream }
+spec:
+  selector: { app: stub-downstream }
+  ports: [{ port: 8090 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: stub-downstream }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: stub-downstream } }
+  template:
+    metadata: { labels: { version: DJS_VERSION, app: stub-downstream } }
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: stub-downstream
+          image: djs-python:DJS_VERSION
+          command: [tini, --, python, -m, djs_stub]
+          envFrom: [{ configMapRef: { name: djs-env } }]
+          env: [{ name: DJS_SERVICE_VERSION, value: DJS_VERSION }]
+          ports: [{ containerPort: 8090 }]
+          readinessProbe:
+            tcpSocket: { port: 8090 }
+            periodSeconds: 2
+          resources:
+            requests: { cpu: 250m, memory: 64Mi }
+            limits: { cpu: "1", memory: 192Mi }

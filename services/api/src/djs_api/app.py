@@ -16,9 +16,10 @@ from djs_common.telemetry import HTTP_TELEMETRY, extract, meter, nanos, setup_te
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import AwareDatetime
 
 from . import store
-from .schemas import JobAccepted, JobPage, JobRequest, JobView
+from .schemas import Deployment, JobAccepted, JobPage, JobRequest, JobView
 
 log = logging.getLogger(__name__)
 submitted = meter.create_counter("djs.jobs.submitted", description="New jobs accepted")
@@ -187,6 +188,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise await explain_refusal(x_client_id, job_id, "requeue")
         operator_action("job.requeue", job_id, headers)
         return JobAccepted(id=job_id, status="QUEUED")
+
+    # Written by scripts/deploy.sh. Every log line, span and metric also names its version.
+    @app.get("/v1/deployments", response_model=list[Deployment])
+    async def list_deployments(
+        service: str | None = None,
+        since: AwareDatetime | None = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ):
+        return [dict(r) for r in await store.deployments(app.state.pool, service, since, limit)]
 
     @app.get("/healthz")
     async def healthz():

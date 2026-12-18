@@ -51,4 +51,23 @@ class HandlersTest {
     var error = assertThrows(Exception.class, () -> Handlers.run(job("new.type", 1, "{}")));
     assertTrue(Handlers.isRetryable(error));
   }
+
+  @Test
+  void benchCanHoldMemory() throws Exception {
+    assertEquals(
+        List.of(new Effect("bench", 1)),
+        Handlers.run(job("bench.java", 1, "{\"work_ms\": 1, \"alloc_mb\": 8}")));
+    assertThrows(
+        Handlers.InvalidPayload.class,
+        () -> Handlers.run(job("bench.java", 1, "{\"alloc_mb\": 5000}")));
+  }
+
+  @Test
+  void healthNeedsRecentBeatsAndReadiness() throws Exception {
+    try (Health health = new Health().serve(0)) {
+      assertTrue(health.live()); // nothing has reported yet
+      health.beat("heartbeat");
+      assertTrue(health.live());
+    }
+  }
 }

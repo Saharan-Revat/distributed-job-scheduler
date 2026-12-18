@@ -1,0 +1,9 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: djs
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.37.0
+    extraPortMappings:
+      - { containerPort: 30080, hostPort: 8080, listenAddress: 127.0.0.1 } # API
+      - { containerPort: 30300, hostPort: 3000, listenAddress: 127.0.0.1 } # Grafana

@@ -208,11 +208,14 @@ class Leadership:
             return True
 
 
-async def run_promoter(pool: asyncpg.Pool, s: Settings, stop: asyncio.Event) -> None:
+async def run_promoter(pool: asyncpg.Pool, s: Settings, stop: asyncio.Event, health=None) -> None:
+    beat = health.beat if health else lambda _: None
     while not stop.is_set():
+        beat("promoter")
         try:
             async with pool.acquire() as conn:
                 while not stop.is_set():
+                    beat("promoter")
                     if await promote_once(conn) < BATCH:
                         await asyncio.sleep(s.promoter_idle_seconds)
         except TRANSIENT_ERRORS as e:
@@ -220,11 +223,15 @@ async def run_promoter(pool: asyncpg.Pool, s: Settings, stop: asyncio.Event) -> 
             await asyncio.sleep(1)
 
 
-async def run_reaper(pool: asyncpg.Pool, redis: Redis, s: Settings, stop: asyncio.Event) -> None:
+async def run_reaper(
+    pool: asyncpg.Pool, redis: Redis, s: Settings, stop: asyncio.Event, health=None
+) -> None:
+    beat = health.beat if health else lambda _: None
     heartbeats = Heartbeats(redis, s.redis_trust_seconds)
     leadership = Leadership(redis, max(5, s.reaper_interval_seconds * 5))
     next_sweep = next_measure = 0.0
     while not stop.is_set():
+        beat("reaper")
         try:
             if await leadership.mine():
                 async with pool.acquire() as conn:

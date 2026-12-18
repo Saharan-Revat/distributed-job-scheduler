@@ -165,6 +165,21 @@ async def requeue(pool: asyncpg.Pool, client_id: str, job_id: UUID) -> dict | No
     return await pool.fetchval(REQUEUE, job_id, client_id, REQUEUE_ATTEMPTS)
 
 
+async def deployments(
+    pool: asyncpg.Pool, service: str | None, since: datetime | None, limit: int
+) -> list[asyncpg.Record]:
+    """Newest first."""
+    return await pool.fetch(
+        """SELECT * FROM deployments
+           WHERE ($1::text IS NULL OR service = $1)
+             AND ($2::timestamptz IS NULL OR started_at >= $2)
+           ORDER BY started_at DESC, id DESC LIMIT $3""",
+        service,
+        since,
+        limit,
+    )
+
+
 async def status_of(pool: asyncpg.Pool, client_id: str, job_id: UUID) -> str | None:
     return await pool.fetchval(
         "SELECT status FROM jobs WHERE id = $1 AND client_id = $2", job_id, client_id

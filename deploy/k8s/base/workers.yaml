@@ -1,0 +1,82 @@
+# `command` replaces the image's entrypoint, so it must start tini again. tini is PID 1, and
+# a forced crash kills the worker process under it: PID 1 ignores SIGKILL (PLAN.md 6.1).
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: worker-python }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: worker-python } }
+  template:
+    metadata: { labels: { version: DJS_VERSION, app: worker-python } }
+    spec:
+      terminationGracePeriodSeconds: 30
+      # Migrations and topics, before the service starts. Safe to run in every pod.
+      initContainers:
+        - name: setup
+          image: djs-python:DJS_VERSION
+          command: [python, -m, djs_common.setup]
+          envFrom: [{ configMapRef: { name: djs-env } }]
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 256Mi }
+      containers:
+        - name: worker-python
+          image: djs-python:DJS_VERSION
+          command: [tini, --, python, -m, djs_worker]
+          envFrom: [{ configMapRef: { name: djs-env } }]
+          env: [{ name: DJS_SERVICE_VERSION, value: DJS_VERSION }]
+          ports: [{ containerPort: 8081 }]
+          startupProbe:
+            httpGet: { path: /healthz, port: 8081 }
+            periodSeconds: 1
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8081 }
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8081 }
+            periodSeconds: 2
+          resources:
+            requests: { cpu: 250m, memory: 128Mi }
+            limits: { cpu: "1", memory: 384Mi }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: worker-java }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: worker-java } }
+  template:
+    metadata: { labels: { version: DJS_VERSION, app: worker-java } }
+    spec:
+      terminationGracePeriodSeconds: 35
+      # Migrations and topics, before the service starts. Safe to run in every pod.
+      initContainers:
+        - name: setup
+          image: djs-python:DJS_VERSION
+          command: [python, -m, djs_common.setup]
+          envFrom: [{ configMapRef: { name: djs-env } }]
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 256Mi }
+      containers:
+        - name: worker-java
+          image: djs-worker-java:DJS_VERSION
+          envFrom: [{ configMapRef: { name: djs-env } }]
+          env: [{ name: DJS_SERVICE_VERSION, value: DJS_VERSION }]
+          ports: [{ containerPort: 8081 }]
+          startupProbe:
+            httpGet: { path: /healthz, port: 8081 }
+            periodSeconds: 1
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8081 }
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8081 }
+            periodSeconds: 2
+          resources:
+            requests: { cpu: 250m, memory: 320Mi }
+            limits: { cpu: "1", memory: 384Mi }

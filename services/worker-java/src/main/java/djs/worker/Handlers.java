@@ -77,7 +77,17 @@ final class Handlers {
   private static List<Effect> bench(Job job, JsonNode payload) throws Exception {
     double workMs = number(payload, "work_ms", 10, 600_000);
     double failAttempts = number(payload, "fail_attempts", 0, Integer.MAX_VALUE);
+    int allocMb = (int) number(payload, "alloc_mb", 0, 4096);
+    // Written, so the memory is really used. More than the heap ends the worker, like a crash.
+    byte[][] held = new byte[allocMb][];
+    for (int i = 0; i < allocMb; i++) {
+      held[i] = new byte[1 << 20];
+      java.util.Arrays.fill(held[i], (byte) 1);
+    }
     Thread.sleep(Duration.ofNanos((long) (workMs * 1e6)));
+    if (held.length > 0 && held[held.length - 1][0] != 1) {
+      throw new IllegalStateException("unreachable; keeps the memory in use until here");
+    }
     if (job.attempt() <= failAttempts) {
       throw new IllegalStateException(
           "planned failure %d of %.0f".formatted(job.attempt(), failAttempts));

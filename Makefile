@@ -6,7 +6,7 @@ endif
 export VERSION ?= $(shell git describe --always --dirty)
 MVN := cd services/worker-java && ./mvnw -q
 
-.PHONY: trace-demo crash-demo runtimes-demo worker-sql test-crash vm-up vm-down up down reset logs test test-unit lint demo spike-db
+.PHONY: kind-up kind-down deploy k8s-crash-demo trace-demo crash-demo runtimes-demo worker-sql test-crash vm-up vm-down up down reset logs test test-unit lint demo spike-db
 
 vm-up: ## Start the project VM (8 CPUs, 10 GB)
 	colima start djs --cpus 8 --memory 10 --disk 60 --activate=false
@@ -52,6 +52,18 @@ runtimes-demo: ## Phase 3: kill every worker of one language and check the other
 
 trace-demo: ## Phase 4: kill a job's worker, then read both attempts from one trace
 	uv run --no-project scripts/demo_trace.py
+
+kind-up: ## Phase 5: create the kind cluster and deploy everything (stop Compose first)
+	scripts/kind-up.sh
+
+deploy: ## Build and roll out to kind, and record it in the deployment history
+	scripts/deploy.sh
+
+kind-down: ## Delete the kind cluster and its data
+	kind delete cluster --name djs
+
+k8s-crash-demo: ## Phase 5: kill workers under load on kind, then reconcile every job
+	uv run --no-project scripts/demo_k8s_crash.py $(ARGS)
 
 worker-sql: ## Copy the Python worker's SQL to the Java worker
 	uv run python scripts/export_worker_sql.py

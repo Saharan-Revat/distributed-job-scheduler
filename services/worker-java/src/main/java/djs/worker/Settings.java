@@ -20,7 +20,8 @@ record Settings(
     double heartbeatTtlSeconds,
     double retryBaseSeconds,
     double retryCapSeconds,
-    int shutdownGraceSeconds) {
+    int shutdownGraceSeconds,
+    int healthPort) {
 
   static Settings from(Map<String, String> env) {
     return new Settings(
@@ -39,7 +40,8 @@ record Settings(
         number(env, "DJS_HEARTBEAT_TTL_SECONDS", 5),
         number(env, "DJS_RETRY_BASE_SECONDS", 1),
         number(env, "DJS_RETRY_CAP_SECONDS", 300),
-        integer(env, "DJS_SHUTDOWN_GRACE_SECONDS", 25));
+        integer(env, "DJS_SHUTDOWN_GRACE_SECONDS", 25),
+        integer(env, "DJS_HEALTH_PORT", 0));
   }
 
   Duration heartbeat() {

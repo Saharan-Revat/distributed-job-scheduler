@@ -1,0 +1,66 @@
+# Grafana, Tempo, Loki, Prometheus and the OpenTelemetry collector in one pod. No service
+# waits for it, and jobs run the same without it. It reads every pod's log files from the
+# node, so it must run on the same node as the services: true on kind, not on a real cluster.
+apiVersion: v1
+kind: Service
+metadata: { name: observability }
+spec:
+  selector: { app: observability }
+  ports:
+    - { name: otlp, port: 4318 }
+    - { name: grafana, port: 3000 }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: grafana }
+spec:
+  type: NodePort
+  selector: { app: observability }
+  ports: [{ port: 3000, nodePort: 30300 }]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: observability-data }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 10Gi } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: observability }
+spec:
+  replicas: 1
+  strategy: { type: Recreate } # the volume can only be used by one pod
+  selector: { matchLabels: { app: observability } }
+  template:
+    metadata: { labels: { app: observability } }
+    spec:
+      containers:
+        - name: observability
+          image: grafana/otel-lgtm:0.43.0
+          env:
+            - { name: OTELCOL_EXTRA_ARGS, value: --config=file:/etc/djs/collector-logs.yaml }
+          ports: [{ containerPort: 3000 }, { containerPort: 4318 }]
+          readinessProbe:
+            exec: { command: [/otel-lgtm/docker/healthcheck.sh] }
+            periodSeconds: 5
+          resources:
+            requests: { cpu: 250m, memory: 1Gi }
+            limits: { memory: 2Gi }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: pod-logs, mountPath: /var/log/pods, readOnly: true }
+            - { name: config, mountPath: /etc/djs/collector-logs.yaml, subPath: collector-logs.yaml }
+            - name: config
+              mountPath: /otel-lgtm/grafana/conf/provisioning/dashboards/djs.yaml
+              subPath: dashboards.yaml
+            - { name: dashboards, mountPath: /otel-lgtm/djs-dashboards }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: observability-data }
+        - name: pod-logs
+          hostPath: { path: /var/log/pods }
+        - name: config
+          configMap: { name: observability-config }
+        - name: dashboards
+          configMap: { name: dashboards }

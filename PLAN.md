@@ -1,6 +1,6 @@
 # Distributed Job Scheduler: Implementation Plan
 
-Status: phases 0 to 4 done; phase 5 next. Started: 2026-12-15.
+Status: phases 0 to 5 done; phase 6 next. Started: 2026-12-15.
 
 ## 0. Starting point and decisions
 
@@ -354,6 +354,17 @@ To tune in phase 6: recovered jobs share the 4 retry slots per worker. In that c
 ### Phase 5: Kubernetes and faults (days 11 to 12)
 - kind deployment, probes, resource limits, `deploy.sh` with deployment history, `inject.py`, nightly crash test.
 - **Demo:** one command creates the cluster; another kills a worker under load and prints the job reconciliation.
+
+**Result (2026-12-18):** the demo passes. `make kind-up` creates the cluster and deploys everything. `make k8s-crash-demo` killed two Python and two Java workers while 30 jobs/sec arrived for 90 seconds, and all 2,700 acknowledged jobs succeeded with one effect each. Like earlier phases, this is a functional check, not the phase 6 benchmark.
+- A kill counts only if the worker exited with 137 and still owned a job just after the kill. The first run counted none: setting `command` in Kubernetes replaces the image's entrypoint, so the Python workers ran as PID 1 and ignored SIGKILL. They now start through `tini` again.
+- Every fault in `faults/inject.py` was run once. Under light load (10 jobs/sec for 330 seconds) with ten of them in turn, all 3,300 load jobs succeeded with one effect each. The broken release was run separately, because it is meant to fail jobs.
+- What the faults did: an out-of-memory job killed a worker on each of its 3 attempts, then went `DEAD`. Slow outside calls succeeded on a later attempt; failing ones went `DEAD` after 5. A frozen worker's job ran again elsewhere, and the liveness probe restarted the frozen container. The broken release added a version to the deployment history, failed every Python job until the rollback, and restored the old version.
+- Worker and freeze faults first submit a 20-second job and target the worker that claims it. Picking any busy worker often hit one whose jobs, at most half a second long, had just finished. They also skip workers without a live heartbeat: a dead worker still owns its jobs, and its replacement can have the same process ID.
+- A Java worker that stops cleanly now exits 0, so a normal rollout no longer shows failed containers.
+- `deploy.sh` adds the image IDs to the version when the code is uncommitted. Otherwise a rebuilt image keeps its tag and Kubernetes does not restart the pods.
+- The nightly workflow (`crash-nightly.yml`) runs the same demo with 5 kills at 10 jobs/sec. It has not run on GitHub yet.
+- Logs on kind are read from the node's pod log files, so the Grafana pod must run on the same node. That holds for kind, not for a cluster with several nodes.
+- Not built yet: `scripts/export-incident.sh`.
 
 ### Phase 6: Measure (days 13 to 14)
 - Run all four tests in section 6, commit the raw data, tune once, and rerun.

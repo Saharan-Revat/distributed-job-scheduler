@@ -33,6 +33,7 @@ class LedgerCredit(BaseModel):
 class Bench(BaseModel):
     work_ms: float = Field(default=10, ge=0, le=600_000)
     fail_attempts: int = Field(default=0, ge=0)  # fail this many times first
+    alloc_mb: int = Field(default=0, ge=0, le=4096)  # memory to hold while working
 
 
 class HttpCall(BaseModel):
@@ -44,6 +45,7 @@ class Handlers:
         self.http = httpx.AsyncClient(
             base_url=s.downstream_url, timeout=s.downstream_timeout_seconds
         )
+        self.simulated_defect = s.simulated_defect
         self.by_type: dict[str, Callable[[Claimed], Awaitable[list[Effect]]]] = {
             "ledger.credit": self.ledger_credit,
             "bench.python": self.bench,
@@ -55,6 +57,9 @@ class Handlers:
         if handler is None:
             # Retryable: during a rollout a newer worker may know this type.
             raise LookupError(f"no handler for job type {job.job_type}")
+        if self.simulated_defect:
+            # What a release that expects a new payload field would raise.
+            raise KeyError("currency")
         return await handler(job)
 
     async def close(self) -> None:
@@ -66,7 +71,9 @@ class Handlers:
 
     async def bench(self, job: Claimed) -> list[Effect]:
         p = Bench.model_validate(job.payload)
+        held = b"x" * (p.alloc_mb << 20)  # written, so the memory is really used
         await asyncio.sleep(p.work_ms / 1000)
+        del held
         if job.attempt <= p.fail_attempts:
             raise RuntimeError(f"planned failure {job.attempt} of {p.fail_attempts}")
         return [Effect("bench", 1)]

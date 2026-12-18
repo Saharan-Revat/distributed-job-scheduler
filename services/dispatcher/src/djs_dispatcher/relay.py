@@ -119,12 +119,17 @@ async def relay_once(conn: asyncpg.Connection, publisher, batch: int) -> int:
     return len(rows)
 
 
-async def run_relay(pool: asyncpg.Pool, publisher, s: Settings, stop: asyncio.Event) -> None:
+async def run_relay(
+    pool: asyncpg.Pool, publisher, s: Settings, stop: asyncio.Event, health=None
+) -> None:
     failing = False
+    beat = health.beat if health else lambda _: None
     while not stop.is_set():
+        beat("relay")
         try:
             async with pool.acquire() as conn:
                 while not stop.is_set():
+                    beat("relay")
                     sent = await relay_once(conn, publisher, s.relay_batch)
                     if sent and failing:
                         log.info("relay recovered")

@@ -1,0 +1,28 @@
+name: crash-nightly
+# Five forced worker crashes at low load on a kind cluster (PLAN.md section 6.1).
+on:
+  schedule: [{ cron: "23 7 * * *" }]
+  workflow_dispatch:
+permissions: { contents: read }
+
+jobs:
+  kind:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: Install kind
+        run: |
+          curl -fsSLo kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+          echo "$(curl -fsSL https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64.sha256sum | cut -d' ' -f1)  kind" | sha256sum -c
+          sudo install kind /usr/local/bin/kind
+      - run: make kind-up
+      - run: make k8s-crash-demo ARGS="--rate 10 --seconds 150 --kills 5"
+      - if: failure()
+        run: |
+          kubectl --context kind-djs -n djs get pods -o wide
+          kubectl --context kind-djs -n djs get events --sort-by=.lastTimestamp | tail -50
+          for d in api dispatcher worker-python worker-java; do
+            kubectl --context kind-djs -n djs logs "deployment/$d" --tail=100 || true
+          done

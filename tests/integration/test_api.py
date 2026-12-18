@@ -158,3 +158,21 @@ async def test_submit_works_when_the_cache_is_down_or_wrong(client, pool, redis_
     client._transport.app.state.cache = IdempotencyCache(create_redis("redis://127.0.0.1:1/0"))
     again = await post(client)
     assert again.json()["id"] == first.json()["id"]
+
+
+async def test_deployments_are_listed_newest_first(client, pool):
+    for service, minutes in (("api", 30), ("worker-java", 20), ("api", 10)):
+        await pool.execute(
+            """INSERT INTO deployments (service, version, environment, status, started_at, actor)
+               VALUES ($1, $2, 'test', 'SUCCEEDED', now() - make_interval(mins => $3), 'me')""",
+            service,
+            f"v{minutes}",
+            minutes,
+        )
+    rows = (await client.get("/v1/deployments")).json()
+    assert [r["version"] for r in rows] == ["v10", "v20", "v30"]
+    rows = (await client.get("/v1/deployments", params={"service": "api", "limit": 1})).json()
+    assert [r["version"] for r in rows] == ["v10"]
+    since = (await client.get("/v1/deployments")).json()[1]["started_at"]
+    assert len((await client.get("/v1/deployments", params={"since": since})).json()) == 2
+    assert (await client.get("/v1/deployments", params={"since": "2026-01-01"})).status_code == 422

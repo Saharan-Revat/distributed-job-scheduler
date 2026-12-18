@@ -56,6 +56,10 @@ final class Worker {
   }
 
   void run(CountDownLatch stop) throws InterruptedException {
+    run(stop, new Health());
+  }
+
+  void run(CountDownLatch stop, Health health) throws InterruptedException {
     List<Lane> lanes = new ArrayList<>();
     Map<String, Integer> sizes =
         Map.of(
@@ -79,12 +83,14 @@ final class Worker {
 
     CountDownLatch finished = new CountDownLatch(1);
     heartbeat.beat(); // be visibly alive before claiming anything
+    health.beat("heartbeat");
     Thread beats =
         startThread(
             "heartbeat",
             () -> {
               while (!finished.await(s.heartbeat().toNanos(), TimeUnit.NANOSECONDS)) {
                 heartbeat.beat();
+                health.beat("heartbeat");
               }
             });
     Thread ownership = startThread("ownership", () -> keepOwnership(finished));
@@ -94,7 +100,9 @@ final class Worker {
     for (Lane lane : lanes) {
       threads.add(startThread("lane", () -> lane.run(stop)));
     }
+    health.ready(true);
     stop.await();
+    health.ready(false);
     long deadline = System.nanoTime() + Duration.ofSeconds(s.shutdownGraceSeconds()).toNanos();
     for (Thread t : threads) {
       t.join();

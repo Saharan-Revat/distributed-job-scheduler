@@ -23,6 +23,7 @@ from djs_common.cache import HEARTBEAT, REDIS_ERRORS
 from djs_common.config import Settings
 from djs_common.crash import crash_point
 from djs_common.db import TRANSIENT_ERRORS
+from djs_common.health import Health
 from djs_common.ids import uuid7
 from djs_common.jobs import DLQ_TOPIC, JobMessage, Priority, Runtime, retry_topic, submit_topic
 from djs_common.telemetry import SECONDS, extract, meter, nanos, tracer
@@ -136,6 +137,8 @@ class Worker:
     def __init__(self, store: JobStore, redis: Redis, s: Settings):
         self.store = store
         self.redis = redis
+        self.health = Health()
+        self.stopping = False
         self.s = s
         self.handlers = Handlers(s)
         self.dead_letters = DeadLetters(s)
@@ -165,6 +168,8 @@ class Worker:
                 background.create_task(self._ownership_loop()),
             ]
             log.info("worker started", extra={"worker_id": self.store.worker_id})
+            self.health.ready = True
+            background.create_task(self._watch_stop(stop))
             try:
                 async with asyncio.TaskGroup() as lanes:
                     for lane in self.lanes:
@@ -181,6 +186,10 @@ class Worker:
         await self.handlers.close()
         log.info("worker stopped", extra={"worker_id": self.store.worker_id})
 
+    async def _watch_stop(self, stop: asyncio.Event) -> None:
+        await stop.wait()
+        self.stopping, self.health.ready = True, False
+
     async def _beat(self) -> bool:
         ttl = int(self.s.heartbeat_ttl_seconds * 1000)
         try:
@@ -193,6 +202,7 @@ class Worker:
     async def _heartbeat_loop(self) -> None:
         healthy = True
         while True:
+            self.health.beat("heartbeat")
             ok = await self._beat()
             if ok != healthy:
                 if ok:

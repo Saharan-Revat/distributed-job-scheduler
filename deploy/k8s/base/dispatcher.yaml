@@ -1,0 +1,40 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: dispatcher }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: dispatcher } }
+  template:
+    metadata: { labels: { version: DJS_VERSION, app: dispatcher } }
+    spec:
+      terminationGracePeriodSeconds: 20
+      # Migrations and topics, before the service starts. Safe to run in every pod.
+      initContainers:
+        - name: setup
+          image: djs-python:DJS_VERSION
+          command: [python, -m, djs_common.setup]
+          envFrom: [{ configMapRef: { name: djs-env } }]
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 256Mi }
+      containers:
+        - name: dispatcher
+          image: djs-python:DJS_VERSION
+          command: [tini, --, python, -m, djs_dispatcher]
+          envFrom: [{ configMapRef: { name: djs-env } }]
+          env: [{ name: DJS_SERVICE_VERSION, value: DJS_VERSION }]
+          ports: [{ containerPort: 8081 }]
+          startupProbe:
+            httpGet: { path: /healthz, port: 8081 }
+            periodSeconds: 1
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8081 }
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /readyz, port: 8081 }
+            periodSeconds: 2
+          resources:
+            requests: { cpu: 250m, memory: 128Mi }
+            limits: { cpu: "1", memory: 256Mi }

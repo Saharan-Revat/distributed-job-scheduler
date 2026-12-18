@@ -1,0 +1,10 @@
+# A one-node kind cluster on this laptop. The API and Grafana are reachable on the
+# same ports as with Compose; use one or the other, never both (PLAN.md section 7).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [../../base]
+configMapGenerator:
+  - name: djs-env
+    behavior: merge
+    literals:
+      - OTEL_RESOURCE_ATTRIBUTES=deployment.environment.name=kind
